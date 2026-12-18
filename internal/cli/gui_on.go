@@ -4,7 +4,10 @@ package cli
 
 import (
 	"log"
+	"os"
+	"runtime"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/applog"
 	"github.com/yetone/magpie/internal/gui"
 	"github.com/yetone/magpie/internal/proc"
@@ -14,6 +17,12 @@ const hasGUI = true
 
 // runGUI starts the desktop app, writing its log to a file (startLog).
 func runGUI(showMain bool, link string) error {
+	// Leave the installed copy and its Windows integration alone.
+	if runtime.GOOS == "windows" && appdir.Portable() != "" {
+		os.Setenv("MAGPIE_NO_INSTALL", "1")
+		os.Setenv("MAGPIE_NO_SHELL_REGISTRATION", "1")
+		os.Setenv("MAGPIE_NO_SHORTCUT", "1")
+	}
 	startLog("app")
 	// SIGHUP, which Wails leaves to magpie, drains the gateway first
 	defer stopGatewayOnSignal(guiStop)()
@@ -33,6 +42,11 @@ var openApp = func(showMain bool, link string) error {
 // Finder, the Dock, the Start menu, an updater): its window, unless
 // Settings › General › Advanced › Show window when magpie opens is Off.
 func runOpened() error {
+	// A double-click on this Windows portable build explicitly opens the
+	// window, including when the saved preference is tray-only.
+	if runtime.GOOS == "windows" && appdir.Portable() != "" {
+		return runWindow("")
+	}
 	gui.PlainOpen = true
 	return runGUI(true, "")
 }

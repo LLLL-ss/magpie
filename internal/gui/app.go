@@ -420,6 +420,11 @@ func Run(version string, showMain bool, link string) error {
 	// before the first webview, which opens WebKit's data where programName says
 	keepWebData()
 	go func() {
+		// A portable desktop smoke test must not take over the user's
+		// magpie:// handler, shell shortcuts or login registration.
+		if runtime.GOOS == "windows" && os.Getenv("MAGPIE_NO_SHELL_REGISTRATION") == "1" && appdir.Portable() != "" {
+			return
+		}
 		if err := registerScheme(); err != nil {
 			log.Println("magpie:// links:", err)
 		}

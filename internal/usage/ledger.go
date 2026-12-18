@@ -1058,6 +1058,9 @@ func (t *Totals) plus(d *Totals) {
 	t.Errors += d.Errors
 	t.Retried += d.Retried
 	t.Canceled += d.Canceled
+	t.Main499 += d.Main499
+	t.Title499 += d.Title499
+	t.Other499 += d.Other499
 	t.Loops += d.Loops
 	t.Input += d.Input
 	t.Output += d.Output

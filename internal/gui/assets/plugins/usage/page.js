@@ -4725,6 +4725,13 @@ function renderLedger() {
     if (l.errors) say("{n} failed", l.errors);
     if (l.retried) say("{n} answered on a retry", l.retried);
     if (l.canceled) say("{n} canceled", l.canceled);
+    if (l.main_499 || l.title_499 || l.other_499) {
+      sum.push("HTTP 499");
+      exact.push("HTTP 499");
+      say("Main requests {n}", l.main_499 || 0);
+      say("Automatic titles {n}", l.title_499 || 0);
+      say("Other requests {n}", l.other_499 || 0);
+    }
   }
   $("#ledSum").textContent = sum.join(" · ");
   // the request that wrote the most to the cache, one click from its detail (recih on X, #6199)

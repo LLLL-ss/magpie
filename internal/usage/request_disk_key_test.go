@@ -11,7 +11,9 @@ import "testing"
 // bodies said so. Media calls priced by what they made (tmr11235 on X,
 // 12-13) moved it on purpose: the sums that skipped a call of no tokens
 // are in these files.
-const rowSourceKey = "source f73bbc2b56d3e2322435ea6d669774a7a9bfa264b6e90a179f843a7b2b8b33ba"
+// The merged 499 counters change ledger.go and usage.go. The first
+// upgrade from stock rebuilds the request cache; the mail fix does not.
+const rowSourceKey = "source 007cd2f55925dc9280024ddd359d9813a28caf3698569f5325899de6cea63270"
 
 // When this is red, the change touched a file in rowSource's go:embed.
 // Move the change out of it if it can live elsewhere (log_index.go and

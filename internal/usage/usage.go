@@ -633,6 +633,11 @@ type Totals struct {
 	Errors   int `json:"errors"`
 	Retried  int `json:"retried,omitempty"`
 	Canceled int `json:"canceled,omitempty"`
+	// HTTP 499 includes client cancellations and local timeouts. Count its
+	// final status by purpose, independently of whether the agent canceled.
+	Main499  int `json:"main_499,omitempty"`
+	Title499 int `json:"title_499,omitempty"`
+	Other499 int `json:"other_499,omitempty"`
 	// Loops are those of Errors magpie ended for looping (LoopErrType):
 	// a model's count of them says how often it got stuck (#1858)
 	Loops      int `json:"loops,omitempty"`
@@ -1068,6 +1073,16 @@ func (t *Totals) count(r Record) {
 		return
 	}
 	t.Calls++
+	if r.Status == StatusCanceled {
+		switch PurposeOf(r.Kind) {
+		case "unmarked":
+			t.Main499++
+		case "kind:thread_title":
+			t.Title499++
+		default:
+			t.Other499++
+		}
+	}
 	switch {
 	case r.Canceled():
 		t.Canceled++

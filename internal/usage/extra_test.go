@@ -155,7 +155,9 @@ func TestExtrasIndexSurvivesARestart(t *testing.T) {
 	extras.m[extraKey(key(4).Time, 4, "", "")] = packExtra(Extra{AskedEffort: "kept"})
 	extras.savedAt = time.Time{}
 	extras.savedOff = 0
-	saveExtras(Path(), mustOpen(t, Path()))
+	f := mustOpen(t, Path())
+	saveExtras(Path(), f)
+	f.Close() // release the Windows handle before replacing the log
 	extras.Unlock()
 	forgetExtras()
 	if x := ExtraLookup()(key(4)); x.AskedEffort != "kept" {
