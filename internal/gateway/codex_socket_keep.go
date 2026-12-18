@@ -90,6 +90,7 @@ type codexKept struct {
 	timer  *time.Timer
 	fields map[string]string
 	input  []itemSum
+	raw    []itemSum // exact item fingerprints, aligned with input
 	output []itemSum
 	// sealed says which of output are reasoning items, which a turn may
 	// come back without: another API's client keeps no Responses reasoning
@@ -273,21 +274,28 @@ type codexTurnShape struct {
 	fields map[string]string
 	input  []json.RawMessage
 	sums   []itemSum
+	raw    []itemSum
 }
 
 // codexShape is body's shape, false for a body that is not continued
 // from: one whose input isn't a list of items, or that names a previous
 // response itself.
 func codexShape(body []byte) (*codexTurnShape, bool) {
+	return codexShapeFor(body, "")
+}
+
+// Only hashes live in the pool. Published slices are immutable, including
+// after the connection is taken and its next turn replaces them.
+func codexShapeFor(body []byte, key string) (*codexTurnShape, bool) {
 	var top map[string]json.RawMessage
-	if json.Unmarshal(body, &top) != nil {
+	if decodeJSONView(body, &top) != nil {
 		return nil, false
 	}
 	if _, ok := top["previous_response_id"]; ok {
 		return nil, false
 	}
 	var input []json.RawMessage
-	if json.Unmarshal(top["input"], &input) != nil {
+	if decodeJSONView(top["input"], &input) != nil {
 		return nil, false
 	}
 	s := &codexTurnShape{fields: map[string]string{}, input: input, sums: make([]itemSum, len(input))}
@@ -302,12 +310,55 @@ func codexShape(body []byte) (*codexTurnShape, bool) {
 		}
 		s.fields[k] = b.String()
 	}
-	for i, it := range input {
+	var prevRaw, prevSums []itemSum
+	if key != "" && len(body) >= 32768 && len(input) <= 8192 {
+		codexKeepMu.Lock()
+		if kept := codexKeepPool[key]; kept != nil {
+			prevRaw, prevSums = kept.raw, kept.input
+		}
+		codexKeepMu.Unlock()
+		s.raw = make([]itemSum, len(input))
+	}
+	// Reuse canonicalization only for identical bytes at the same position.
+	// Delta acceptance still compares the full canonical digests as before.
+	digest := func(i int) bool {
+		it := input[i]
+		if s.raw != nil {
+			s.raw[i] = sha256.Sum256(it)
+			if i < len(prevRaw) && i < len(prevSums) && s.raw[i] == prevRaw[i] {
+				s.sums[i] = prevSums[i]
+				return true
+			}
+		}
 		sum, ok := codexSocketItem(it)
-		if !ok {
+		s.sums[i] = sum
+		return ok
+	}
+	if len(body) < 128<<10 || len(input) < 16 || len(prevRaw) > 0 {
+		for i := range input {
+			if !digest(i) {
+				return nil, false
+			}
+		}
+	} else {
+		var wg sync.WaitGroup
+		var invalid atomic.Bool
+		run := func(start int) {
+			for i := start; i < len(input); i += 4 {
+				if !digest(i) {
+					invalid.Store(true)
+					return
+				}
+			}
+		}
+		for j := 1; j < 4; j++ {
+			wg.Go(func() { run(j) })
+		}
+		run(0)
+		wg.Wait()
+		if invalid.Load() {
 			return nil, false
 		}
-		s.sums[i] = sum
 	}
 	return s, true
 }

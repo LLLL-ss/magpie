@@ -292,6 +292,10 @@ func minTime(a, b time.Time) time.Time {
 // a provider about to be asked again was saved at another address
 // (readdressedOf).
 func pauseAlive(ctx context.Context, w http.ResponseWriter, kept *keptAlive, streams bool, start time.Time, d time.Duration, moved func() bool) bool {
+	return pauseAliveSlot(ctx, w, kept, streams, start, d, moved, nil)
+}
+
+func pauseAliveSlot(ctx context.Context, w http.ResponseWriter, kept *keptAlive, streams bool, start time.Time, d time.Duration, moved func() bool, wake <-chan struct{}) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	edits := editsOf(moved)
@@ -310,6 +314,8 @@ func pauseAlive(ctx context.Context, w http.ResponseWriter, kept *keptAlive, str
 			hw.keepAlive()
 		}
 		select {
+		case <-wake:
+			return ctx.Err() == nil
 		case <-t.C:
 			return true
 		case <-ctx.Done():
@@ -328,6 +334,10 @@ func pauseAlive(ctx context.Context, w http.ResponseWriter, kept *keptAlive, str
 // provider about to be asked again was saved at another address. false:
 // ctx ended first.
 func pauseUntilReaddressed(ctx context.Context, d time.Duration, moved func() bool) bool {
+	return pauseUntilReaddressedSlot(ctx, d, moved, nil)
+}
+
+func pauseUntilReaddressedSlot(ctx context.Context, d time.Duration, moved func() bool, wake <-chan struct{}) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	edits := editsOf(moved)
@@ -336,6 +346,8 @@ func pauseUntilReaddressed(ctx context.Context, d time.Duration, moved func() bo
 	}
 	for {
 		select {
+		case <-wake:
+			return ctx.Err() == nil
 		case <-t.C:
 			return true
 		case <-ctx.Done():

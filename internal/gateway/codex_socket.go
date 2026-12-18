@@ -262,7 +262,7 @@ func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Resp
 		key = codexKeepKeyOf(req, conversationID(req.Header, body), "")
 	}
 	if key != "" {
-		if s, ok := codexShape(body); ok {
+		if s, ok := codexShapeFor(body, key); ok {
 			shape = s
 		} else {
 			key = ""
@@ -315,13 +315,18 @@ func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Resp
 		return viaHTTP()
 	}
 	res, err := t.socket(req, msg, key, shape, shun, relay, copilot)
-	if errors.Is(err, errCodexSocketRelayError) {
+	if errors.Is(err, errCodexSocketRelayError) || errors.Is(err, errCodexRelayNoReply) {
+		noReply := errors.Is(err, errCodexRelayNoReply)
 		// a relay's socket answered a new turn with an error: HTTP
 		// answers it, and a relay whose HTTP takes the turn it refused
 		// is one whose socket isn't to be asked
 		res, err := viaHTTP()
-		if err == nil && res.StatusCode < 400 {
-			shunCodexSocket(req.URL.Host, "an error frame its HTTP route answered", codexRelayShun)
+		if err == nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+			if noReply {
+				shunCodexSocket(req.URL.Host, "socket ended before a reply, HTTP accepted the same turn", codexSocketShun)
+			} else {
+				shunCodexSocket(req.URL.Host, "an error frame its HTTP route answered", codexRelayShun)
+			}
 		}
 		return res, err
 	}
@@ -366,6 +371,8 @@ var (
 	// errCodexSocketRelayError says a relay's new socket answered with
 	// an error frame ahead of the reply: the turn goes over HTTP.
 	errCodexSocketRelayError = errors.New("codex: a relay's error over HTTP")
+	// This relay accepted a complete new message then closed without a reply.
+	errCodexRelayNoReply = errors.New("codex: relay closed before the reply")
 )
 
 // codexSocketMessage is req's turn as the body of the socket's
@@ -670,7 +677,11 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 		}
 		if err != nil {
 			body.Close()
-			// nothing of the reply has been handed on yet
+			// Only a complete upload on a fresh, auto-selected relay is
+			// evidence for a host backoff. A 1009 applies by size alone.
+			if k.relay && !reused && req.Context().Err() == nil && websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
+				return nil, errCodexRelayNoReply
+			}
 			return nil, ended(err)
 		}
 		if frame == nil { // dropped
@@ -959,7 +970,7 @@ func (b *codexSocketBody) frame() ([]byte, error) {
 		if id := topGet(data, "response").Get("id").String(); id != "" && b.shape != nil {
 			// kept for the conversation's next turn, which may carry on
 			// from this one
-			b.k.fields, b.k.input = b.shape.fields, b.shape.sums
+			b.k.fields, b.k.input, b.k.raw = b.shape.fields, b.shape.sums, b.shape.raw
 			b.k.output, b.k.sealed, b.k.relayed, b.k.shapes, b.k.replyID = b.output, b.sealed, b.relayed, b.shapes, id
 			b.k.turnless = b.turnless
 			codexKeepPut(b.k)

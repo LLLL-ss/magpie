@@ -22,8 +22,11 @@ import (
 // pick says why. The cheap checks come first, so an unset model costs a
 // held settings read.
 func desktopSubagentPick(r *http.Request, agent, named, resolved string, body []byte) *SubagentPick {
+	if agent != "claude-desktop" {
+		return nil
+	}
 	to := provider.DesktopSubagentModel()
-	if to == "" || agent != "claude-desktop" || to == named || to == resolved {
+	if to == "" || to == named || to == resolved {
 		return nil
 	}
 	if sub, _ := subagentOf(r.Header); sub == "" {
@@ -58,8 +61,11 @@ func desktopSubagentPick(r *http.Request, agent, named, resolved string, body []
 // model pick already checked the agent id and tools, so the body isn't decoded
 // twice. With no effort set, even that check is left out.
 func desktopSubagentEffort(r *http.Request, agent string, body []byte, pick *SubagentPick) string {
+	if agent != "claude-desktop" {
+		return ""
+	}
 	level := provider.DesktopSubagentEffort()
-	if level == "" || agent != "claude-desktop" {
+	if level == "" {
 		return ""
 	}
 	if pick == nil {

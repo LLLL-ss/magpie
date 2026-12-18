@@ -450,15 +450,12 @@ func unserved(asked string) bool {
 		return false
 	}
 	id := strings.TrimSuffix(asked, "[1m]")
-	if catalogNames.get(struct{}{}, namesInCatalog)[id] {
+	// An active, explicitly named provider already answers this question.
+	// Do not build the whole catalog just to decide on a stand-in.
+	if pid, _, ok := strings.Cut(id, "/"); ok && provider.NamedOn(pid) {
 		return false
 	}
-	if pid, _, ok := strings.Cut(id, "/"); ok {
-		if p, err := provider.Find(pid); err == nil && p.On() {
-			return false
-		}
-	}
-	return true
+	return !catalogNames.get(struct{}{}, namesInCatalog)[id]
 }
 
 // catalogNames is every catalog entry's id and model id, kept by
@@ -698,6 +695,7 @@ type Call struct {
 
 // Server is the gateway.
 type Server struct {
+	omni   omniPauses
 	client *http.Client
 	// videoHolds are the videos whose vendor asked to wait before their
 	// status is asked again (video_busy.go)
@@ -1174,6 +1172,14 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	// once another magpie on this config folder lets go of it (serving.go:
 	// a Kubernetes rolling update's old pod, draining)
 	releaseServing := holdServing(ctx, servingLockPath(), func() {
+		bg.Go("warmMasking", func() {
+			if m, ok := gwmw.Served(); ok {
+				if warmer, yes := m.(interface{ WarmInstalled() }); yes {
+					warmer.WarmInstalled()
+				}
+			}
+		})
+		bg.Go("warmOmniProxy", func() { warmOmniProxy(ctx) })
 		// the magpie serving the gateway, and only it, keeps the saved accounts
 		// signed in, so two never refresh one sign-in at once
 		bg.Go("provider.KeepLoginsAlive", func() { provider.KeepLoginsAlive(ctx) })
@@ -5477,8 +5483,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		hw.first.start = began
 		hw.first.onFirst = s.trace.firstContent(tr)
-		// when the request that last went out began to (GetConn), and
-		// when its body was written
+		// The first network send in this try, and its final write.
 		var asking, asked, wrote atomic.Int64
 		var nt netTrace // where the try's time went (TryNet)
 		attemptBody := body
@@ -6223,6 +6228,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		try.Wire = wentAs
 		try.Entry, try.EntryWhy = entryOf()
 		try.Swapped, try.Routed = swapped(asName, call.Usage.Served) && !usage.ListedAs(c.p.ID, c.model, call.Usage.Served), usage.GroupRouted(asName, call.Usage.Served)
+		if call.Status >= 200 && call.Status < 300 && !hw.failed() && r.Context().Err() == nil {
+			s.omni.completed(c)
+		}
 		try.TTFT, try.FirstText = hw.first.ms()
 		// the reply's first reasoning, or, when its stream didn't show the
 		// reasoning being written, the time it went to the vendor
@@ -7097,7 +7105,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			skipped = append(skipped, c.label()+": "+call.Error)
 			again++
-			if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
+			ok, spent := s.waitOmni(r.Context(), c, hw, wait, !isGroup, func(d time.Duration, wake <-chan struct{}) bool {
+				return pauseUntilReaddressedSlot(r.Context(), d, readdressedOf([]candidate{c}), wake)
+			})
+			if spent < wait {
+				try.Again = spent.Milliseconds()
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			}
+			if ok {
 				i--
 				continue
 			}
@@ -7420,7 +7435,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 				skipped = append(skipped, c.label()+": "+call.Error)
 				rounds, busyNow = rounds+1, carriedOver(busyNow, next)
-				if pauseAlive(r.Context(), w, kept, streams, start, wait, readdressedOf(next)) {
+				ok, spent := s.waitOmni(r.Context(), c, hw, wait, !isGroup && len(next) == 1 && next[0].who() == c.who(), func(d time.Duration, wake <-chan struct{}) bool {
+					return pauseAliveSlot(r.Context(), w, kept, streams, start, d, readdressedOf(next), wake)
+				})
+				if spent < wait {
+					try.Again = spent.Milliseconds()
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				}
+				if ok {
 					cands = append(cands[:i+1:i+1], next...)
 					continue
 				}
@@ -7440,7 +7462,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			skipped = append(skipped, c.label()+": "+call.Error)
 			again++
-			if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
+			ok, spent := s.waitOmni(r.Context(), c, hw, wait, !isGroup, func(d time.Duration, wake <-chan struct{}) bool {
+				return pauseUntilReaddressedSlot(r.Context(), d, readdressedOf([]candidate{c}), wake)
+			})
+			if spent < wait {
+				try.Again = spent.Milliseconds()
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			}
+			if ok {
 				i--
 				continue
 			}
@@ -15272,7 +15301,7 @@ var paceWords = lazyre.New(`(?i)rate.?limit|per (minute|hour|day)|\bTP[MD]\b|ple
 // answering try's body written, was magpie's own work, the tries that
 // failed first with their pauses (from the first try's start to this
 // one's), and this try's wait for a slot (queued). asked is when the
-// request that went out began to (GetConn, UnixNano; 0 when unknown):
+// first request in this try went out (GetConn, UnixNano; 0 when unknown):
 // after it is connecting and sending the body, which is neither. #1532:
 // OpenCode Go held a try ~100 s before its 503, and the detail called the
 // whole of it magpie's.

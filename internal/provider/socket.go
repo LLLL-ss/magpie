@@ -84,6 +84,12 @@ func (p Provider) SocketByDefault() bool {
 	return err == nil && u.Scheme == "https" && openAIHost(u.Host)
 }
 
+// XingchiResponses matches the native Responses endpoints for history image fitting.
+func (p Provider) XingchiResponses() bool {
+	base := strings.TrimRight(strings.TrimSpace(p.Responses), "/")
+	return strings.EqualFold(base, "https://api.xingchiapi.com") || strings.EqualFold(base, "https://api.xingchiapi.com/v1")
+}
+
 // openAIHost says host is OpenAI's own API.
 func openAIHost(host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {

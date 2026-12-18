@@ -8,6 +8,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"os"
 	"slices"
 	"strings"
 
@@ -26,7 +27,8 @@ import (
 // whole conversation's, in every protocol, Messages' base64 blocks,
 // Chat's and Responses' data URLs and Gemini's inline data alike. An
 // image at a URL goes as it came, and so does one that wouldn't come out
-// smaller, one that can't be read, and, with no size set, every one.
+// smaller or one that can't be read. With no size set only the earlier
+// large screenshots of Xingchi's Responses relay are considered.
 
 // shrinkPatches names the entries imagesShrunk keeps in fitted, apart
 // from Codex's (patches > 0), Claude's (-1) and the classifier's (-2).
@@ -36,10 +38,16 @@ const shrinkPatches = -3
 // as it came: written again, it would save next to nothing.
 const shrinkLeast = 64 << 10
 
-// imagesShrunk is body with every inline image of its history fitted to
-// p.ImageSide (shrinkRefit), the rest of it byte for byte as it came.
+// An explicit image size applies to the whole conversation, even when
+// automatic history compression is off.
 func imagesShrunk(p provider.Provider, to provider.Protocol, body []byte) []byte {
-	if p.ImageSide <= 0 || !bodyHas(body, "base64") && !bodyHas(body, "nline") {
+	if p.ImageSide <= 0 {
+		if to == provider.Responses && p.Account == nil && len(body) >= historyImageMin {
+			return xingchiHistory(p, body)
+		}
+		return body
+	}
+	if !bodyHas(body, "base64") && !bodyHas(body, "nline") {
 		return body
 	}
 	kind, path := to, historyOf(to)
@@ -107,6 +115,45 @@ func imagesShrunk(p provider.Provider, to provider.Protocol, body []byte) []byte
 	}
 	out.Write(body[last:])
 	return out.Bytes()
+}
+
+// Replaying screenshots over HTTP can dominate a turn's upload. Keep the
+// latest user message and everything since it, including fresh tool output.
+// A missing boundary leaves the conversation alone.
+const historyImageMin = 256 << 10 // bytes on the wire, per data URL
+
+func xingchiHistory(p provider.Provider, body []byte) []byte {
+	if !p.XingchiResponses() {
+		return body
+	}
+	if !bodyHas(body, "input_image") || strings.EqualFold(os.Getenv("MAGPIE_XINGCHI_HISTORY_IMAGES"), "off") {
+		return body
+	}
+	// Changing a prefix on a working socket would turn a delta into a
+	// full upload. Only optimize HTTP and an automatic fallback to it.
+	mode := p.SocketMode()
+	if mode == provider.SocketOn || mode == provider.SocketAuto && !codexShunned("api.xingchiapi.com") {
+		return body
+	}
+	items := getIn(body, "input").Array()
+	keep := latestUser(provider.Responses, items)
+	if keep <= 0 {
+		return body
+	}
+	standard, _ := codexImageLimits("auto")
+	jobs := imageJobs(body)
+	old := jobs[:0]
+	for _, j := range jobs {
+		if j.end > items[keep].Index || j.l != standard || len(j.url) < historyImageMin {
+			continue
+		}
+		if !strings.HasPrefix(j.url, "data:image/png;base64,") && !strings.HasPrefix(j.url, "data:image/jpeg;base64,") {
+			continue
+		}
+		j.l, j.refit = imageLimits{side: 1600, patches: shrinkPatches}, shrinkRefit
+		old = append(old, j)
+	}
+	return fitResponseImages(body, old)
 }
 
 // shrinkSpot is where an image's data sits: a data URL whole, or base64

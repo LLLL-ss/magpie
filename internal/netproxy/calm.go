@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"time"
 
@@ -103,7 +104,14 @@ var calmed sync.Map // *http.Transport -> *calmPool
 // kept HTTP/2 connection, or back to net/http to dial one.
 type calmAlt struct{ Pool *calmPool }
 
+// A call on the alternate transport skips net/http's GetConn if it
+// finds a stream. A miss falls back to net/http, which reports its own.
+type calmGetConnKey struct{}
+
 func (a calmAlt) RoundTrip(req *http.Request) (*http.Response, error) {
+	if h := httptrace.ContextClientTrace(req.Context()); h != nil && h.GetConn != nil {
+		req = req.WithContext(context.WithValue(req.Context(), calmGetConnKey{}, h.GetConn))
+	}
 	res, err := a.Pool.t2.RoundTrip(req)
 	if noCachedConn(err) {
 		return nil, http.ErrSkipAltProtocol
@@ -157,7 +165,6 @@ func (p *calmPool) add(authority string, c *tls.Conn) error {
 
 func (p *calmPool) GetClientConn(req *http.Request, addr string) (*http2.ClientConn, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	kept := p.conns[addr][:0]
 	var got *calmConn
 	for _, c := range p.conns[addr] {
@@ -170,8 +177,13 @@ func (p *calmPool) GetClientConn(req *http.Request, addr string) (*http2.ClientC
 		}
 	}
 	p.conns[addr] = kept
+	p.mu.Unlock()
 	if got == nil {
 		return nil, http2.ErrNoCachedConn
+	}
+	// Client callbacks must never run with the pool locked.
+	if get, ok := req.Context().Value(calmGetConnKey{}).(func(string)); ok {
+		get(addr)
 	}
 	got.w.asked()
 	return got.cc, nil

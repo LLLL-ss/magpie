@@ -1629,6 +1629,13 @@ func find(ps []Provider, id string) (Provider, bool) {
 	return Provider{}, false
 }
 
+// NamedOn checks the same id or name as Find without cloning the
+// provider's models or searching for other installations on a miss.
+func NamedOn(id string) bool {
+	p := lookIn(sharedAll(), id)
+	return p != nil && p.On()
+}
+
 // Find looks a provider up by id (or name, case-insensitively).
 func Find(id string) (*Provider, error) {
 	p, err := findIn(sharedAll(), id)

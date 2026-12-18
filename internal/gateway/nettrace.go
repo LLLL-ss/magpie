@@ -75,6 +75,7 @@ func (n *netTrace) hooks(asking, asked, wrote *atomic.Int64) *httptrace.ClientTr
 		GetConn: func(string) {
 			now := time.Now()
 			asking.Store(now.UnixNano())
+			asked.CompareAndSwap(0, now.UnixNano())
 			n.mu.Lock()
 			if n.first.IsZero() {
 				n.first = now
@@ -110,10 +111,25 @@ func (n *netTrace) hooks(asking, asked, wrote *atomic.Int64) *httptrace.ClientTr
 		},
 		TLSHandshakeDone: func(tls.ConnectionState, error) { at(func(c *netCycle, now time.Time) { c.tlsDone = now }) },
 		GotConn: func(i httptrace.GotConnInfo) {
-			at(func(c *netCycle, now time.Time) { c.gotConn, c.reused = now, i.Reused })
+			at(func(c *netCycle, now time.Time) {
+				// A custom pool can report only GotConn. We can still separate
+				// writing the request from the gateway's preparation.
+				if c.getConn.IsZero() {
+					c.getConn = now
+					asking.Store(now.UnixNano())
+					asked.CompareAndSwap(0, now.UnixNano())
+					if n.first.IsZero() {
+						n.first = now
+					}
+					n.asks++
+				}
+				c.gotConn, c.reused = now, i.Reused
+			})
 		},
 		WroteRequest: func(httptrace.WroteRequestInfo) {
-			asked.Store(asking.Load())
+			// A later write (e.g. HTTP after a socket) ends the send stage,
+			// but the earlier network work must never count as local work.
+			asked.CompareAndSwap(0, asking.Load())
 			wrote.Store(time.Now().UnixNano())
 			at(func(c *netCycle, now time.Time) {
 				c.wrote = now

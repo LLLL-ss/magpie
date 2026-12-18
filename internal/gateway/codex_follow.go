@@ -45,6 +45,9 @@ type codexLeads struct {
 	// next is closed, and replaced, when any conversation's own turn
 	// comes (codexSideSession waits on it)
 	next chan struct{}
+	// Untied memory workers can emit many calls without a user turn.
+	// Keep only expiry times, never their models or request bodies.
+	workers map[[2]string]time.Time
 }
 
 type codexLead struct {
@@ -66,6 +69,7 @@ func (l *codexLeads) saw(r *http.Request, kind, model string) {
 	}
 	l.last[key] = codexLead{model: model, at: time.Now()}
 	if l.next != nil {
+		l.workers = nil
 		close(l.next)
 		l.next = nil
 	}
@@ -91,14 +95,23 @@ func (l *codexLeads) saw(r *http.Request, kind, model string) {
 // one magpie has seen a turn of, and when this key's last turn came when
 // it wasn't.
 func (l *codexLeads) lookup(r *http.Request, body []byte) (model string, tied bool, at time.Time) {
+	ids := sideThreads(r, body)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lookupLocked(r, ids)
+}
+
+func sideThreads(r *http.Request, body []byte) [3]string {
 	meta := requestSessionMetadata(r.Header, body)
 	parent := meta.Parent
 	if parent == "" {
 		parent = strings.TrimSpace(r.Header.Get("x-codex-parent-thread-id"))
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, id := range []string{parent, meta.Forked, sessionOf(r.Header)} {
+	return [3]string{parent, meta.Forked, sessionOf(r.Header)}
+}
+
+func (l *codexLeads) lookupLocked(r *http.Request, ids [3]string) (model string, tied bool, at time.Time) {
+	for _, id := range ids {
 		if v, ok := l.thread[id]; ok && id != "" {
 			return v.model, true, v.at
 		}
@@ -143,24 +156,46 @@ var (
 // memory call before any turn at all is Codex consolidating as it starts,
 // with no turn on the way: it takes the config's model at once.
 func (l *codexLeads) sideOf(r *http.Request, body []byte, beside bool) string {
-	model, tied, at := l.lookup(r, body)
+	ids := sideThreads(r, body)
+	// Subscribe under the lookup lock so a turn cannot be missed between
+	// checking its timestamp and taking the notification channel.
+	l.mu.Lock()
+	model, tied, at := l.lookupLocked(r, ids)
 	if tied && !beside || model == "" && beside || model != "" && time.Since(at) < codexSideFresh {
+		l.mu.Unlock()
 		return model
 	}
-	l.mu.Lock()
 	if l.next == nil {
 		l.next = make(chan struct{})
 	}
 	next := l.next
+	worker := beside && !tied && ids[0] == "" && ids[1] == "" && ids[2] != ""
+	key := [2]string{access.Caller(r.Context()).KeyID, ids[2]}
+	wait := codexSideWait
+	if worker && time.Now().Before(l.workers[key]) {
+		// Same background thread, already waited in full and no turn has
+		// arrived since. Still allow a racing turn to change the model.
+		wait = min(wait, 150*time.Millisecond)
+	}
 	l.mu.Unlock()
-	t := time.NewTimer(codexSideWait)
+	t := time.NewTimer(wait)
 	defer t.Stop()
+	expired := false
 	select {
 	case <-next:
 	case <-t.C:
+		expired = true
 	case <-r.Context().Done():
 	}
-	model, _, _ = l.lookup(r, body)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if worker && expired && r.Context().Err() == nil && next == l.next && wait == codexSideWait {
+		if l.workers == nil || len(l.workers) >= codexLeadsCap {
+			l.workers = make(map[[2]string]time.Time)
+		}
+		l.workers[key] = time.Now().Add(5 * time.Minute)
+	}
+	model, _, _ = l.lookupLocked(r, ids)
 	return model
 }
 

@@ -242,7 +242,7 @@ func httpsAt(t *testing.T, f *fakeSocketBackend, id, host, sock string) *atomic.
 	}))
 	t.Cleanup(up.Close)
 	p := provider.Provider{ID: id, Name: id, Key: "sk-" + id, Models: []string{"m1"}, Responses: "https://" + host + "/v1", Socket: sock,
-		InsecureTLS: true, Resolve: map[string][]string{host: {up.Listener.Addr().String()}}}
+		Proxy: "direct", InsecureTLS: true, Resolve: map[string][]string{host: {up.Listener.Addr().String()}}}
 	if err := provider.Save(p); err != nil {
 		t.Fatal(err)
 	}

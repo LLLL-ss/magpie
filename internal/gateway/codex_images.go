@@ -44,7 +44,11 @@ func codexImagesFit(p provider.Provider, to provider.Protocol, body []byte) []by
 	if p.Account == nil || p.Account.Agent != "codex" || to != provider.Responses || !bodyHas(body, `input_image`) {
 		return body
 	}
-	jobs := imageJobs(body)
+	return fitResponseImages(body, imageJobs(body))
+}
+
+// fitResponseImages changes only the data URLs of the selected Responses parts.
+func fitResponseImages(body []byte, jobs []fitJob) []byte {
 	if len(jobs) == 0 {
 		return body
 	}

@@ -44,7 +44,9 @@ var (
 func KeepFresh() {
 	keeping.Store(true)
 	var retry time.Duration
+	initial := true
 	for {
+		before := Resets()
 		wait := freshEvery
 		if Stale() {
 			if err := fetch(); err != nil {
@@ -53,6 +55,14 @@ func KeepFresh() {
 			} else {
 				retry = 0
 			}
+		}
+		// Serve and the desktop already run this loop off the request
+		// path. Parse the local catalog here, including a replacement
+		// just installed by Sync. Leave idle eviction and retry timing
+		// alone when a check finds no change.
+		if initial || Resets() != before {
+			load()
+			initial = false
 		}
 		time.Sleep(wait)
 	}
