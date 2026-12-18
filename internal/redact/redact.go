@@ -17,7 +17,6 @@
 package redact
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
@@ -169,6 +168,9 @@ type rule struct {
 	// pattern can match, for a rule with no marker to look for: a run of
 	// 51 base58 letters
 	may func(string) bool
+	// near selects complete ranges for this pattern. Offsets and boundary
+	// checks still refer to the original text.
+	near candidates
 }
 
 const (
@@ -186,7 +188,7 @@ var rules = append([]rule{
 	// prefix (#2946)
 	{kind: "API_KEY", re: lazyre.New(`ark-[A-Za-z0-9][A-Za-z0-9_-]{15,}`), markers: []string{"ark-"}, bound: tokenCh, ok: secretValue},
 	{kind: "API_KEY", re: lazyre.New(`(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,})`), markers: []string{"gh", "github_pat_", "glpat-"}, bound: tokenCh},
-	{kind: "API_KEY", re: lazyre.New(`AIza[0-9A-Za-z_-]{35}`), markers: []string{"AIza"}, bound: tokenCh},
+	{kind: "API_KEY", re: lazyre.New(`AIza[0-9A-Za-z_-]{35}(?:[0-9A-Za-z_-]{2})?`), markers: []string{"AIza"}, bound: tokenCh},
 	{kind: "API_KEY", re: lazyre.New(`xox[abposr]-[0-9A-Za-z-]{10,}`), markers: []string{"xox"}, bound: tokenCh},
 	{kind: "API_KEY", re: lazyre.New(`(?:sk|rk)_live_[0-9A-Za-z]{20,}`), markers: []string{"_live_"}, bound: tokenCh},
 	{kind: "API_KEY", re: lazyre.New(`(?:AKIA|ASIA)[0-9A-Z]{16}`), markers: []string{"AKIA", "ASIA"}, bound: alnum},
@@ -207,17 +209,20 @@ var rules = append([]rule{
 	// X-Auth-Key (the Global API Key) and X-Auth-User-Service-Key (the
 	// Origin CA key) headers, whatever the key looks like
 	{kind: "SECRET", re: lazyre.New(`(?i)x-auth-(?:user-service-)?key["']?[ \t]*[:=][ \t]*["']?([A-Za-z0-9._-]{16,})`),
-		fold: []string{"x-auth-"}, ahead: 120, ok: notAVariable},
+		fold: []string{"x-auth-"}, ok: notAVariable},
 	// An R2 Access Key ID (32 hex, the id of its API token) is an id and
 	// goes as written (TestIDsGoAsWritten); its Secret Access Key (64 hex)
 	// is masked under a secret's name.
 	{kind: "TOKEN", re: lazyre.New(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), markers: []string{"eyJ"}, bound: tokenCh},
 	// the password of user:password@host, or of :password@host as a Redis
 	// URL has it with no user
-	{kind: "PASSWORD", re: lazyre.New(`[A-Za-z][A-Za-z0-9+.-]*://[^\s:@/?#"'<>]*:([^\s@/?#"'<>]{3,})@`), markers: []string{"://"}, ok: notAVariable, at: hiddenInURL},
+	{kind: "PASSWORD", re: lazyre.New(`[A-Za-z][A-Za-z0-9+.-]*://[^\s:@/?#"'<>]*:([^\s@/?#"'<>]{3,})@`), markers: []string{"://"}, near: markedTokens("://"), ok: notAVariable, at: hiddenInURL},
 	// password = …, API_KEY: "…", as .env files and configs have them
 	{kind: "SECRET", re: lazyre.New(`(?i)[A-Za-z0-9_.-]*(?:` + secretNames.pattern() + `)[A-Za-z0-9_.-]*` + quote + `[ \t]*[:=][ \t]*` + quote + `(` + secretCh + `{8,})`),
-		markers: secretNames.markers(), may: hasAssign, ok: secretValue, at: fieldAt, field: true},
+		fold: secretNames.markers(), near: assignments, may: hasAssign, ok: secretValue, at: fieldAt, field: true},
+	// A password in a sentence ends before the sentence's closing stop.
+	{kind: "SECRET", re: lazyre.New(`(?i)\b(?:password|passwd|passphrase|api[ _-]?key|access[ _-]?token)[ \t]+is[ \t]+` + quote + `(` + secretCh + `{7,}[A-Za-z0-9_\-/+=~!@#%^&*])`),
+		fold: []string{" is ", "\tis ", " is\t", "\tis\t"}, at: fieldAt, ok: secretValue, field: true},
 	// an env var's name says what it holds in the upper case: a
 	// SERVICE_X_KEY, a DB_PASS (#2946). The names above have a word for the
 	// secret in them; these only end in one, and only in the upper case is
@@ -225,38 +230,45 @@ var rules = append([]rule{
 	// code's: a sort key, a cache key, a public key (notAPlainKey turns the
 	// upper-case ones of those away too).
 	{kind: "SECRET", re: lazyre.New(`(?:^|[^A-Za-z0-9_.-])[A-Za-z0-9_.-]*_(?:KEY|PASS)` + quote + `[ \t]*[:=][ \t]*` + quote + `(` + secretCh + `{8,})`),
-		markers: fieldNames{{"key", "key"}, {"pass", "pass"}}.markers(), may: hasAssign, ok: secretValue, at: namedSecretAt, field: true},
+		markers: []string{"_KEY", "_PASS"}, near: assignments, may: hasAssign, ok: secretValue, at: namedSecretAt, field: true},
 	// an Authorization or Cookie header's value is a secret whatever it
 	// looks like: an opaque bearer token, a session value (#2946)
 	{kind: "SECRET", re: lazyre.New(`(?im)^[ \t]*(?:authorization|cookie)[ \t]*:[ \t]*(\S[^\r\n]{7,})`),
-		markers: fieldNames{{"authorization", "authorization"}, {"cookie", "cookie"}}.markers(), ok: headerValue},
+		fold: []string{"authorization", "cookie"}, near: leadingFields("authorization", "cookie"), ok: headerValue},
 	// a field called key and nothing more, as providers.json has one: "key":
 	// "oc_sk_…" (#195). Only a long value of letters and digits both, since
 	// code calls anything a key: a map's "key": "value", sort_key, keyboard.
 	{kind: "SECRET", re: lazyre.New(`(?i)(?:^|[^A-Za-z0-9_.-])` + quote + `key` + quote + `[ \t]*[:=][ \t]*` + quote + `(` + secretCh + `{16,})`),
-		markers: fieldNames{{"key", "key"}}.markers(), may: hasAssign, ok: secretValue, at: fieldAt, field: true},
+		fold: []string{"key"}, near: assignments, may: hasAssign, ok: secretValue, at: fieldAt, field: true},
 	// a password after its name in Chinese, Japanese or Korean, as people
 	// write one into a message: 密码：786kih, 密碼是 hunter2, パスワード: … .
 	// Unlike password = in a config, nothing in code is called 密码, so
 	// any value of four or more is taken, digits only too (CyberCaius on
 	// Discord); a sentence's closing stop is no part of it.
-	{kind: "PASSWORD", re: cjkNamed(cjkPasswordNames), fold: lowerAll(cjkPasswordNames), back: 64, ahead: 100, ok: notAVariable, field: true},
+	{kind: "PASSWORD", re: cjkNamed(cjkPasswordNames), fold: lowerAll(cjkPasswordNames), ok: notAVariable, field: true},
 	// a key, a secret or a token after its name the same way: 密钥为 …,
 	// 令牌是 …, 金鑰： … . A key of digits only is taken after 为, 是, ：
 	// or = when it has six or more and counts nothing, so 密钥为12231241
 	// is masked and 密钥为 2048 位 is left.
-	{kind: "SECRET", re: cjkNamed(cjkKeyNames), fold: lowerAll(cjkKeyNames), back: 64, ahead: 100, at: keyAt, field: true},
+	{kind: "SECRET", re: cjkNamed(cjkKeyNames), fold: lowerAll(cjkKeyNames), at: keyAt, field: true},
 	// an English name for one before 为, 為, 是 or ：, as a Chinese message
 	// has it: apikey 为 …, token 是 …, API Key：… (CyberCaius on Discord).
 	// password = … and API_KEY: … in a config are the SECRET rule's above.
 	{kind: "SECRET", re: lazyre.New(`(?i)(?:` + secretNames.pattern() + `|pwd|api[ ]key|access[ ]key|secret[ ]key|key|\bpin(?:[ ]?code)?)` + quote +
 		`[ \t]*(?:[为為是][ \t]*[:：]?|：)[ \t]*(?:\\?["'“「])?(` + secretCh + `{3,}[A-Za-z0-9_\-/+=~!@#%^&*])`),
-		fold: cjkCopulas, back: 24, ahead: 260, at: keyAt, field: true},
+		fold: cjkCopulas, at: keyAt, field: true},
 
-	{kind: "EMAIL", re: lazyre.New(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`), markers: []string{"@"}, bound: alnum + "_%+-", ok: realEmail, at: emailAt, cat: catPersonal},
-	{kind: "ID_CARD", re: lazyre.New(`[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`), bound: alnum, may: digitRun(17), ok: chineseID, cat: catPersonal},
-	{kind: "PHONE", re: lazyre.New(`(?:\+?86[- ]?)?1[3-9]\d{9}`), bound: alnum, may: digitRun(11), at: phoneAt, cat: catPersonal},
-	{kind: "BANK_CARD", re: lazyre.New(`[3-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?`), bound: alnum, may: spacedDigits(12), ok: luhn, cat: catPersonal},
+	{kind: "EMAIL", re: lazyre.New(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`), markers: []string{"@"}, near: markedTokens("@"), fix: emailSpan, at: emailAt, cat: catPersonal},
+	{kind: "ID_CARD", re: lazyre.New(`[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`), bound: alnum, may: digitRun(17), near: numberCandidates(17), ok: chineseID, cat: catPersonal},
+	// Grouped numbers need the same checks for order IDs, units and paths
+	// as compact numbers. An area code in parentheses is also unambiguous.
+	// A closing parenthesis interrupts the digit run before the last seven.
+	{kind: "PHONE", re: lazyre.New(`(?:\+?86[- ]?)?1[3-9]\d[ -]\d{4}[ -]\d{4}` +
+		`|(?:\+1[ -]?)?(?:\([2-9]\d{2}\)[ ]?|[2-9]\d{2}[ -])[2-9]\d{2}[ -]\d{4}` +
+		`|\+81[ -]?[789]0[ -]\d{4}[ -]\d{4}|\+44[ -]?(?:7\d{3}[ -]\d{6}|20[ -]\d{4}[ -]\d{4})`),
+		bound: alnum, may: spacedDigits(7), near: numberCandidates(10), at: groupedPhoneAt, cat: catPersonal},
+	{kind: "PHONE", re: lazyre.New(`(?:\+?86[- ]?)?1[3-9]\d{9}`), bound: alnum, may: digitRun(11), near: numberCandidates(11), at: phoneAt, cat: catPersonal},
+	{kind: "BANK_CARD", re: lazyre.New(`[3-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?`), bound: alnum, may: spacedDigits(12), near: numberCandidates(12), ok: luhn, cat: catPersonal},
 }, append(moreRules, cryptoRules...)...)
 
 // The rules below have no word to look for, so each ran its pattern
@@ -337,7 +349,7 @@ func lowerAll(names []string) []string {
 // cjkNamed is a value after one of names: after ：, :, =, 为, 為, 是, は
 // or 는, quoted or not, or after nothing but a space.
 func cjkNamed(names []string) *lazyre.RE {
-	return lazyre.New(`(?i)(?:` + strings.Join(names, "|") + `)[ \t]*(?:[:：=][ \t]*|[为為是][ \t]*[:：]?[ \t]*|は[ \t]*|는[ \t]*)?(?:\\?["'“「])?(` + secretCh + `{3,63}[A-Za-z0-9_\-/+=~!@#%^&*])`)
+	return lazyre.New(`(?i)(?:` + strings.Join(names, "|") + `)[ \t]*(?:[:：=][ \t]*|[为為是][ \t]*[:：]?[ \t]*|は[ \t]*|는[ \t]*)?(?:\\?["'“「])?(` + secretCh + `{3,}[A-Za-z0-9_\-/+=~!@#%^&*])`)
 }
 
 // fieldNames are what a field that holds a secret is called: a pattern for
@@ -658,6 +670,34 @@ func namedSecretAt(s string, a, b int) bool {
 	return notPlainKeyOrCode(s, a, b) && fieldAt(s, a, b)
 }
 
+// Only a whole domain or one of its subdomains is an example address.
+func inDomain(host, domain string) bool {
+	domain = strings.TrimPrefix(domain, ".")
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
+// emailSpan keeps the full domain when it is valid. Some tools join
+// a capitalized status marker directly to an address (".orgDONE").
+// Only split an unrecognized ending at a lower-to-upper boundary and
+// leave the marker intact. Keep the original token boundary checks.
+func emailSpan(s string, a, b int) (int, int, bool) {
+	const edges = alnum + "_%+-"
+	if a > 0 && strings.IndexByte(edges, s[a-1]) >= 0 || b < len(s) && strings.IndexByte(edges, s[b]) >= 0 {
+		return a, b, false
+	}
+	if realEmail(s[a:b]) {
+		return a, b, true
+	}
+	cut := b
+	for cut > a && s[cut-1] >= 'A' && s[cut-1] <= 'Z' {
+		cut--
+	}
+	if b-cut < 2 || cut-a < 2 || s[cut-1] < 'a' || s[cut-1] > 'z' {
+		return a, b, false
+	}
+	return a, cut, realEmail(s[a:cut])
+}
+
 func realEmail(v string) bool {
 	at := strings.LastIndexByte(v, '@')
 	if strings.EqualFold(v[:at], "git") {
@@ -680,7 +720,7 @@ func realEmail(v string) bool {
 		return false
 	}
 	for _, fake := range []string{"example.com", "example.org", "example.net", "localhost", ".test", ".invalid", ".example"} {
-		if host == strings.TrimPrefix(fake, ".") || strings.HasSuffix(host, fake) {
+		if inDomain(host, fake) {
 			return false
 		}
 	}
@@ -880,15 +920,21 @@ func loadKey() []byte {
 	return b
 }
 
-var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+var tagEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
 // tag is the placeholder v of kind goes as, made and not remembered: a
 // value sent as written (Warn) is named by it in the record of what was
 // found, and a preview names each value by it.
 func tag(kind, v string) string {
-	h := hmac.New(sha256.New, key())
-	h.Write([]byte(kind + "\x00" + v))
-	return "{{" + kind + "_" + strings.ToLower(b32.EncodeToString(h.Sum(nil))[:8]) + "}}"
+	ph := borrowHMAC()
+	ph.h.Write([]byte(kind + "\x00" + v))
+	var digest [sha256.Size]byte
+	ph.h.Sum(digest[:0])
+	sentHMACPool.Put(ph)
+	// Eight base32 characters use exactly the first five bytes.
+	var suffix [8]byte
+	tagEncoding.Encode(suffix[:], digest[:5])
+	return "{{" + kind + "_" + string(suffix[:]) + "}}"
 }
 
 func placeholder(kind, v string) string {
@@ -1872,6 +1918,9 @@ func (r rule) by() string {
 // FindAllStringSubmatchIndex has them: in all of s, or, for a rule with
 // ahead set, only around its fold markers.
 func (r rule) matches(s, lower string) [][]int {
+	if r.near != nil {
+		return r.candidateMatches(s)
+	}
 	if r.ahead == 0 {
 		return r.findAll(s)
 	}
@@ -1948,11 +1997,12 @@ func lowerASCII(s string) string {
 	}
 	b := []byte(s)
 	for ; i < len(b); i++ {
-		if c := b[i]; 'A' <= c && c <= 'Z' {
-			b[i] = c + 'a' - 'A'
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
 		}
 	}
-	return string(b)
+	// This private copy is never modified after the string is returned.
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
 // takes says s[a:b] is a value r masks: nothing it may not touch beside

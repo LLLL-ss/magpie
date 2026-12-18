@@ -390,7 +390,14 @@ func modelFits(s string, a, b int, kind string, args bool) bool {
 		}
 		// a bare hex run is a hash or an id unless something calls it a key;
 		// one with words after it is a hash in a tool's output
-		if f := strings.Fields(v); len(f) > 1 && hexRe.MatchString(f[0]) || modCacheRe.MatchString(v) {
+		f := strings.Fields(v)
+		if len(f) > 1 && hexRe.MatchString(f[0]) || modCacheRe.MatchString(v) {
+			return false
+		}
+		// A numbered list can put an index in the model's span with a
+		// SHA-1 or SHA-256 digest. Keep explicit credentials protected.
+		if len(f) == 2 && len(f[0]) <= 6 && strings.Trim(f[0], digits) == "" &&
+			(len(f[1]) == 40 || len(f[1]) == 64) && hexRe.MatchString(f[1]) && !credentialAt(s, a) {
 			return false
 		}
 		if pinnedAfter(s, b) {

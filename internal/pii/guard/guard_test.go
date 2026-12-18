@@ -91,6 +91,7 @@ func TestTokenizerMatchesHF(t *testing.T) {
 }
 
 func TestModelFinds(t *testing.T) {
+	t.Setenv("MAGPIE_GUARD_CUDA", "off") // This test exercises the CPU kernels.
 	m, err := Load(dir(t))
 	if err != nil {
 		t.Fatal(err)
@@ -119,6 +120,7 @@ func TestModelFinds(t *testing.T) {
 // tokenizer and ended magpie), and finds in the valid text around it
 // what it finds without the byte, with every span inside the text.
 func TestModelFindsAroundMalformedBytes(t *testing.T) {
+	t.Setenv("MAGPIE_GUARD_CUDA", "off") // This test exercises the CPU kernels.
 	m, err := Load(dir(t))
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +152,7 @@ func TestModelFindsAroundMalformedBytes(t *testing.T) {
 // TestWindowsAtOnceReadAsOneByOne: a text of many windows, read with its
 // windows at once, finds what it does read a window at a time.
 func TestWindowsAtOnceReadAsOneByOne(t *testing.T) {
+	t.Setenv("MAGPIE_GUARD_CUDA", "off") // This test exercises the CPU kernels.
 	m, err := Load(dir(t))
 	if err != nil {
 		t.Fatal(err)

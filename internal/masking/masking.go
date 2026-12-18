@@ -26,6 +26,18 @@ import (
 // Masker masks as the settings say, read on each call.
 type Masker struct{}
 
+// WarmInstalled starts the selected in-process model before the first turn.
+// This path never chooses a new model, starts a download or saves settings.
+func (Masker) WarmInstalled() {
+	st := settings.Shared()
+	if (!st.Redact && !st.RedactPersonal) || !ModelWanted(st) || st.RedactModelName != pii.AstrLinkGuard {
+		return
+	}
+	if m := pii.Of(pii.AstrLinkGuard); m.Installed() {
+		m.Warm()
+	}
+}
+
 // Wanted says settings st ask for anything to be masked.
 func Wanted(st settings.Settings) bool {
 	return st.Redact || st.RedactPersonal || len(st.RedactWords) > 0

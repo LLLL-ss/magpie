@@ -55,12 +55,38 @@ var cjkUnits = []string{"条", "个", "次", "元", "字节", "毫秒", "纳秒"
 // currencies, right before a number, make it an amount ($15012345678).
 var currencies = []string{"$", "¥", "￥", "€", "£", "usd", "cny", "rmb", "eur", "gbp"}
 
+// Check for a piece of a longer number or an identifier before accepting
+// a country code. Explicit country codes also occur in fields like "desk".
+func groupedPhoneAt(s string, a, b int) bool {
+	if amountOrCount(s, a, b) || idWordBefore(s, a, true) {
+		return false
+	}
+	if a >= 2 && (s[a-1] == '.' || s[a-1] == '-') && decimalByte(s[a-2]) {
+		return false
+	}
+	if b+1 < len(s) && (s[b] == '-' || s[b] == ' ') && decimalByte(s[b+1]) {
+		return false
+	}
+	if s[a] == '+' || strings.HasPrefix(s[a:b], "86") && b-a >= 15 {
+		if name, _, ok := fieldName(s, a); ok && !phoneName(name) {
+			for _, word := range nameWords(name) {
+				if idWordBefore(word, len(word), false) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return phoneContext(s, a, b)
+}
+
 // phoneAt says the PHONE rule's s[a:b] is a phone, not an id of the same
 // form.
 func phoneAt(s string, a, b int) bool {
-	if b-a > 11 {
-		return true // +86, 86
-	}
+	return b-a > 11 || phoneContext(s, a, b)
+}
+
+func phoneContext(s string, a, b int) bool {
 	if name, prev, ok := fieldName(s, a); ok {
 		return phoneName(name) || prev != "" && phoneName(prev) || strings.EqualFold(name, "number")
 	}

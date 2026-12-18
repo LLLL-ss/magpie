@@ -29,14 +29,19 @@ import (
 const vocabSize = 40003
 
 type tokenizer struct {
-	pieces  pieceIndex
-	scores  []float64
-	maxLen  int // the longest piece, in bytes
-	unk     int
-	unkCost float64
-	special []special
-	trie    []uint32 // the charsmap's double array
-	norm    []byte   // and the strings it points at
+	// ascii maps single bytes to their one-byte normalization plus one.
+	// Zero delegates to the grapheme normalizer. CR always delegates
+	// because CRLF is one grapheme, unlike other ASCII pairs.
+	ascii     [128]uint8
+	prefixLen *[1 << 16]uint8
+	pieces    pieceIndex
+	scores    []float64
+	maxLen    int // the longest piece, in bytes
+	unk       int
+	unkCost   float64
+	special   []special
+	trie      []uint32 // the charsmap's double array
+	norm      []byte   // and the strings it points at
 	// dropSpace is a pre-tokenizer that starts with WhitespaceSplit (the
 	// embedder's): every run of whitespace is dropped, after a digit too
 	dropSpace bool
@@ -157,6 +162,33 @@ func loadTokenizer(path string, size int) (*tokenizer, error) {
 		t.trie[i] = binary.LittleEndian.Uint32(raw[4+4*i:])
 	}
 	t.norm = raw[4+n:]
+	if size == vocabSize {
+		for c := 0; c < 128; c++ {
+			if c == '\r' {
+				continue
+			}
+			r := byte(c)
+			if mapped, ok := t.transform(string([]byte{r})); ok {
+				if len(mapped) != 1 || mapped[0] >= 128 {
+					continue
+				}
+				r = mapped[0]
+			}
+			t.ascii[c] = r + 1
+		}
+		// A missing two-byte prefix rules out every longer piece. Use
+		// byte lengths only to prune lookups, never to select a token.
+		if t.maxLen < 256 {
+			t.prefixLen = new([1 << 16]uint8)
+			for id := range t.scores {
+				x := t.pieces.piece(id)
+				if len(x) > 1 {
+					i := uint16(x[0])<<8 | uint16(x[1])
+					t.prefixLen[i] = max(t.prefixLen[i], uint8(len(x)))
+				}
+			}
+		}
+	}
 	return t, nil
 }
 
@@ -258,18 +290,31 @@ func (v vocabSpan) each(scores bool, f func(piece []byte, quoted bool, score flo
 
 // encode is text's tokens, without <s> and </s>.
 func (t *tokenizer) encode(text string) []token {
+	return t.encodeWith(text, nil)
+}
+
+func (t *tokenizer) encodeWith(text string, memo map[string][]token) []token {
 	var out []token
+	if len(text) >= 512 {
+		if memo == nil {
+			memo = make(map[string][]token, 128)
+		}
+		out = make([]token, 0, min(1024, len(text)/6))
+	}
 	at := 0
 	for at < len(text) {
 		s, e, id := t.nextSpecial(text, at)
 		if s < 0 {
 			s, e = len(text), len(text)
 		}
-		out = t.encodePlain(out, text[at:s], at)
+		out = t.encodePlain(out, text[at:s], at, memo)
 		if id >= 0 {
 			out = append(out, token{id, s, e})
 		}
 		at = e
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -307,11 +352,14 @@ type nchar struct {
 	s, e int
 }
 
-func (t *tokenizer) encodePlain(out []token, text string, base int) []token {
+func (t *tokenizer) encodePlain(out []token, text string, base int, memo map[string][]token) []token {
 	if text == "" {
 		return out
 	}
+	// Each worker can reuse segmentations in its batch. The cached
+	// character indices are mapped back to this occurrence's offsets.
 	norm := t.normalize(text, base)
+	var scratch [64]nchar
 	for _, piece := range pretokenize(norm, t.dropSpace) {
 		// Metaspace: spaces become ▁, the piece starts with one, and each
 		// ▁ starts a word of its own
@@ -321,12 +369,13 @@ func (t *tokenizer) encodePlain(out []token, text string, base int) []token {
 			}
 		}
 		if piece[0].r != '▁' {
-			piece = append([]nchar{{'▁', piece[0].s, piece[0].e}}, piece...)
+			scratch[0] = nchar{'▁', piece[0].s, piece[0].e}
+			piece = append(scratch[:1], piece...)
 		}
 		w := 0
 		for i := 1; i <= len(piece); i++ {
 			if i == len(piece) || piece[i].r == '▁' {
-				out = t.unigram(out, piece[w:i])
+				out = t.splitWord(out, piece[w:i], memo)
 				w = i
 			}
 		}
@@ -392,6 +441,21 @@ func (t *tokenizer) normalize(text string, base int) []nchar {
 			out = append(out, nchar{r, o[0], o[1]})
 			k++
 		}
+	}
+	if len(text) >= 128 {
+		for i := 0; i < len(text); i++ {
+			c := text[i]
+			if c >= 128 || t.ascii[c] == 0 {
+				break
+			}
+			out = append(out, nchar{rune(t.ascii[c] - 1), base + i, base + i + 1})
+		}
+		if len(out) == len(text) {
+			return out
+		}
+		// A following non-ASCII combining mark can join the previous
+		// byte. Restart from the original grapheme boundary.
+		out = out[:0]
 	}
 	g := graphemes.FromString(text)
 	for g.Next() {
@@ -466,6 +530,9 @@ func (t *tokenizer) transform(s string) (string, bool) {
 // tokenizers library finds it (on a tie the split found first), with a
 // run of characters no piece has as one <unk>.
 func (t *tokenizer) unigram(out []token, word []nchar) []token {
+	return t.splitWord(out, word, nil)
+}
+func (t *tokenizer) splitWord(out []token, word []nchar, memo map[string][]token) []token {
 	n := len(word)
 	if n == 0 {
 		return out
@@ -482,6 +549,16 @@ func (t *tokenizer) unigram(out []token, word []nchar) []token {
 		buf = utf8.AppendRune(buf, c.r)
 	}
 	at = append(at, len(buf))
+	remember := memo != nil && n >= 4 && n <= 63
+	if remember {
+		if ids, ok := memo[string(buf)]; ok {
+			for _, u := range ids {
+				out = append(out, token{u.id, word[u.start].s, word[u.end-1].e})
+			}
+			return out
+		}
+		remember = len(memo) < 256
+	}
 	type node struct {
 		score float64
 		from  int
@@ -503,7 +580,11 @@ func (t *tokenizer) unigram(out []token, word []nchar) []token {
 		from := at[ci]
 		base := best[ci].score
 		single := false
-		for cj := ci + 1; cj <= n && at[cj]-from <= t.maxLen; cj++ {
+		limit := t.maxLen
+		if t.prefixLen != nil && from+1 < len(buf) {
+			limit = max(1, int(t.prefixLen[uint16(buf[from])<<8|uint16(buf[from+1])]))
+		}
+		for cj := ci + 1; cj <= n && at[cj]-from <= limit; cj++ {
 			id, ok := t.pieces.find(buf[from:at[cj]])
 			if !ok {
 				continue
@@ -527,16 +608,29 @@ func (t *tokenizer) unigram(out []token, word []nchar) []token {
 	rev := revStack[:0]
 	for cj := n; cj > 0; {
 		nd := best[cj]
-		rev = append(rev, token{nd.id, word[nd.from].s, word[cj-1].e})
+		rev = append(rev, token{nd.id, nd.from, cj})
 		cj = nd.from
+	}
+	var cached []token
+	if remember {
+		cached = make([]token, 0, len(rev))
 	}
 	for i := len(rev) - 1; i >= 0; i-- {
 		tk := rev[i]
 		if tk.id == t.unk && len(out) > 0 && out[len(out)-1].id == t.unk && i < len(rev)-1 {
-			out[len(out)-1].end = tk.end
+			out[len(out)-1].end = word[tk.end-1].e
+			if remember {
+				cached[len(cached)-1].end = tk.end
+			}
 			continue
 		}
-		out = append(out, tk)
+		if remember {
+			cached = append(cached, tk)
+		}
+		out = append(out, token{tk.id, word[tk.start].s, word[tk.end-1].e})
+	}
+	if remember {
+		memo[string(buf)] = cached
 	}
 	return out
 }

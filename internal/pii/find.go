@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 	"unsafe"
 
@@ -59,7 +60,8 @@ type backend struct {
 	// piece is at most: chunkSize where 0. A request that stops waiting
 	// leaves the model finishing the chunk it is on, so a model that reads
 	// on the CPU has short ones.
-	chunk int
+	chunk     int
+	batchSize func() int
 	// sent are the texts and pieces a request went without the model's
 	// reading (by hash): what a request sent unread before.
 	sent sentSet
@@ -137,18 +139,72 @@ func (b *backend) find(ctx context.Context, texts []string) ([][]redact.Found, e
 	return b.findWith(ctx, texts, b.classify)
 }
 
+// A long history can take hundreds of turns on the classifier. Its
+// strings and chunk size are immutable throughout one find. Keep their
+// hashes and boundaries for those turns only. Cache hits and claims
+// still consult the shared cache each time, including after yielding.
+// The worker owns these maps. A canceled caller reads the shared cache
+// directly and never touches the worker's maps.
+type readMemo struct {
+	sums map[textView][32]byte
+	cuts map[textView][]span
+}
+
+// The pointer keeps its backing bytes live. The length distinguishes
+// overlapping slices with a common start. Independently allocated equal
+// texts still share answers by SHA-256, just as before.
+type textView struct {
+	data *byte
+	size int
+}
+
+func (m *readMemo) sum(s string) [32]byte {
+	if m == nil {
+		return textSum(s)
+	}
+	v := textView{unsafe.StringData(s), len(s)}
+	if k, ok := m.sums[v]; ok {
+		return k
+	}
+	k := textSum(s)
+	m.sums[v] = k
+	return k
+}
+
+func (m *readMemo) pieces(s string, size int) []span {
+	if m == nil {
+		return cut(s, size)
+	}
+	v := textView{unsafe.StringData(s), len(s)}
+	if ps, ok := m.cuts[v]; ok {
+		return ps
+	}
+	ps := cut(s, size)
+	m.cuts[v] = ps
+	return ps
+}
+
 func (b *backend) findWith(ctx context.Context, texts []string, classify func([]string) ([][]redact.Found, error)) ([][]redact.Found, error) {
 	b.loadCache()
 	out, miss := b.known(texts, nil)
 	if len(miss) == 0 {
 		return out, nil
 	}
+	var memo *readMemo
+	total := 0
+	for _, i := range miss {
+		total += len(texts[i])
+		if total > 2*b.size() {
+			memo = &readMemo{make(map[textView][32]byte), make(map[textView][]span)}
+			break
+		}
+	}
 	// what a request goes without the model's reading, or with it, is
 	// sent now: what was sent unread before is the backlog
 	lenient := IsBounded(ctx)
 	var ks [][32]byte
-	for _, u := range b.missing(texts, miss, nil) {
-		ks = append(ks, textSum(u))
+	for _, u := range b.missingWith(memo, texts, miss, nil) {
+		ks = append(ks, memo.sum(u))
 	}
 	backlog := b.sent.mark(ks)
 	// a request that waits for every text but has a bound (masking's
@@ -160,8 +216,8 @@ func (b *backend) findWith(ctx context.Context, texts []string, classify func([]
 	// how much of the texts this request has left for the model to read
 	left := func(got map[[32]byte][]redact.Found, miss []int, read int) int {
 		n, old := 0, 0
-		for _, u := range b.missing(texts, miss, got) {
-			if backlog[textSum(u)] {
+		for _, u := range b.missingWith(memo, texts, miss, got) {
+			if backlog[memo.sum(u)] {
 				old += len(u)
 			} else {
 				n += len(u)
@@ -214,8 +270,9 @@ func (b *backend) findWith(ctx context.Context, texts []string, classify func([]
 		got := map[[32]byte][]redact.Found{}
 		// read again: the requests before this one in turn had most of a
 		// history in common with it, and asked already
-		out, miss := b.known(texts, got)
+		out, miss := b.knownWith(memo, texts, got)
 		read := 0 // of the backlog
+		var cost time.Duration
 		for c := 0; len(miss) > 0; c++ {
 			if c > 0 {
 				// a caller that stopped waiting leaves the chunks after
@@ -243,12 +300,12 @@ func (b *backend) findWith(ctx context.Context, texts []string, classify func([]
 				answer(result{nil, err})
 				return
 			}
-			units := b.missing(texts, miss, got)
+			units := b.missingWith(memo, texts, miss, got)
 			if len(units) == 0 {
-				miss = b.still(texts, miss, got, out)
+				miss = b.still(memo, texts, miss, got, out)
 				continue
 			}
-			if early && !answered && !slices.ContainsFunc(units, func(u string) bool { return !backlog[textSum(u)] }) {
+			if early && !answered && !slices.ContainsFunc(units, func(u string) bool { return !backlog[memo.sum(u)] }) {
 				answer(result{slices.Clone(out), &Partial{Missing: len(miss), Of: len(texts), Err: afterSent}})
 				rctx = after
 			}
@@ -257,7 +314,7 @@ func (b *backend) findWith(ctx context.Context, texts []string, classify func([]
 				// what the rules find
 				var keep []string
 				for _, u := range units {
-					if !backlog[textSum(u)] || read < backlogCap {
+					if !backlog[memo.sum(u)] || read < backlogCap {
 						keep = append(keep, u)
 					}
 				}
@@ -266,7 +323,40 @@ func (b *backend) findWith(ctx context.Context, texts []string, classify func([]
 				}
 				units = keep
 			}
-			chunks, parts, wait, release := b.claim(units)
+			// In bounded mode a batch can also include the first
+			// backlog chunks. claimLimited checks the same byte cap
+			// at each chunk boundary. Strict mode retains early reply.
+			limit := 1
+			if b.batchSize != nil && len(units) > 1 && (len(backlog) == 0 || lenient && (until.IsZero() || time.Until(until) > 500*time.Millisecond)) {
+				limit = max(1, b.batchSize())
+				if len(backlog) > 0 {
+					limit = min(limit, 4)
+				} else if lenient && !until.IsZero() && cost > 0 {
+					limit = fitReadBatch(limit, cost, time.Until(until))
+				} else if limit == 32 && cost == 0 && (until.IsZero() || time.Until(until) > 1500*time.Millisecond) {
+					// Avoid a second launch for a tiny tail when all
+					// the remaining chunks fit in one extended batch.
+					count, width := 1, 0
+					for _, u := range units {
+						if width > 0 && width+len(u) > b.size() {
+							count++
+							width = 0
+						}
+						if count > limit+4 {
+							break
+						}
+						width += len(u) + len(sep)
+					}
+					if count > limit && count <= limit+4 {
+						limit = count
+					}
+				}
+			}
+			var budget map[[32]byte]bool
+			if lenient && limit > 1 {
+				budget = backlog
+			}
+			chunks, parts, wait, release := b.claimLimited(units, limit, budget, read)
 			if len(chunks) == 0 {
 				// Another request is reading the remaining texts or has
 				// already finished them since we looked in the cache.
@@ -278,28 +368,39 @@ func (b *backend) findWith(ctx context.Context, texts []string, classify func([]
 						return
 					}
 				}
-				miss = b.still(texts, miss, got, out)
+				miss = b.still(memo, texts, miss, got, out)
 				continue
 			}
-			found, err := classifySafely(classify, chunks[:1])
+			started := time.Now()
+			found, err := classifySafely(classify, chunks)
+			if lenient && len(chunks) >= 8 {
+				cost = time.Since(started) / time.Duration(len(chunks))
+			}
 			if err != nil {
 				release()
 				answer(result{nil, err})
 				return
 			}
+			if len(found) != len(parts) {
+				release()
+				answer(result{nil, errors.New("unexpected model result count")})
+				return
+			}
 			b.cache.mu.Lock()
-			for _, p := range parts[0] {
-				k := textSum(p.s)
-				if backlog[k] {
-					read += len(p.s)
+			for j, chunk := range parts {
+				for _, p := range chunk {
+					k := memo.sum(p.s)
+					if backlog[k] {
+						read += len(p.s)
+					}
+					got[k] = spread(p.s, within(found[j], p.at, p.at+len(p.s)))
+					b.cache.put(k, got[k])
 				}
-				got[k] = spread(p.s, within(found[0], p.at, p.at+len(p.s)))
-				b.cache.put(k, got[k])
 			}
 			b.cache.mu.Unlock()
 			release()
 			b.saveSoon()
-			miss = b.still(texts, miss, got, out)
+			miss = b.still(memo, texts, miss, got, out)
 		}
 		answer(result{out, nil})
 	}()
@@ -333,12 +434,12 @@ func classifySafely(classify func([]string) ([][]redact.Found, error), texts []s
 // still is which of texts' miss are still missing, with got (this
 // call's answers) and what others' requests found meanwhile; out gets
 // what is known of the rest.
-func (b *backend) still(texts []string, miss []int, got map[[32]byte][]redact.Found, out [][]redact.Found) []int {
+func (b *backend) still(memo *readMemo, texts []string, miss []int, got map[[32]byte][]redact.Found, out [][]redact.Found) []int {
 	sub := make([]string, len(miss))
 	for j, i := range miss {
 		sub[j] = texts[i]
 	}
-	o, m := b.known(sub, got)
+	o, m := b.knownWith(memo, sub, got)
 	for j, i := range miss {
 		out[i] = o[j]
 	}
@@ -354,6 +455,17 @@ func (b *backend) still(texts []string, miss []int, got map[[32]byte][]redact.Fo
 // reads in progress under the same lock. A waiter looks again when
 // the first read it found ends.
 func (b *backend) claim(units []string) (chunks []string, parts [][]part, wait <-chan struct{}, release func()) {
+	return b.claimN(units, 1)
+}
+
+// claimN reserves up to limit chunks. The packing order matches joinAt.
+func (b *backend) claimN(units []string, limit int) (chunks []string, parts [][]part, wait <-chan struct{}, release func()) {
+	return b.claimLimited(units, limit, nil, 0)
+}
+
+func (b *backend) claimLimited(units []string, limit int, backlog map[[32]byte]bool, read int) (chunks []string, parts [][]part, wait <-chan struct{}, release func()) {
+	oldBytes := 0
+	count := 1
 	var rest []string
 	var ks [][32]byte
 	var n int
@@ -369,8 +481,15 @@ func (b *backend) claim(units []string) (chunks []string, parts [][]part, wait <
 		if fs, ok := b.cache.get(k); ok && fits(fs, u) {
 			continue
 		}
-		if len(rest) > 0 && n+len(u) > b.size() {
-			break
+		if n > 0 && n+len(u) > b.size() {
+			if count >= limit || backlog != nil && read+oldBytes >= backlogCap {
+				break
+			}
+			count++
+			n = 0
+		}
+		if backlog[k] {
+			oldBytes += len(u)
 		}
 		rest = append(rest, u)
 		ks = append(ks, k)
@@ -560,11 +679,15 @@ func textSum(s string) [32]byte {
 // a long one is put together from its pieces, once all of them are known,
 // and kept whole then too.
 func (b *backend) known(texts []string, got map[[32]byte][]redact.Found) (out [][]redact.Found, miss []int) {
+	return b.knownWith(nil, texts, got)
+}
+
+func (b *backend) knownWith(memo *readMemo, texts []string, got map[[32]byte][]redact.Found) (out [][]redact.Found, miss []int) {
 	out = make([][]redact.Found, len(texts))
 	b.cache.mu.Lock()
 	defer b.cache.mu.Unlock()
 	look := func(s string) ([]redact.Found, bool) {
-		k := textSum(s)
+		k := memo.sum(s)
 		if fs, ok := got[k]; ok {
 			return fs, true
 		}
@@ -578,7 +701,7 @@ func (b *backend) known(texts []string, got map[[32]byte][]redact.Found) (out []
 			out[i] = fs
 			continue
 		}
-		ps := cut(t, b.size())
+		ps := memo.pieces(t, b.size())
 		if len(ps) < 2 {
 			miss = append(miss, i)
 			continue
@@ -600,7 +723,7 @@ func (b *backend) known(texts []string, got map[[32]byte][]redact.Found) (out []
 			continue
 		}
 		out[i] = spread(t, merge(all))
-		b.cache.put(textSum(t), out[i])
+		b.cache.put(memo.sum(t), out[i])
 	}
 	return out, miss
 }
@@ -811,17 +934,21 @@ func merge(fs []redact.Found) []redact.Found {
 // the last text's first: an agent's history is oldest first, and what is
 // new in a request is at its end.
 func (b *backend) missing(texts []string, miss []int, got map[[32]byte][]redact.Found) []string {
+	return b.missingWith(nil, texts, miss, got)
+}
+
+func (b *backend) missingWith(memo *readMemo, texts []string, miss []int, got map[[32]byte][]redact.Found) []string {
 	var out []string
 	seen := map[[32]byte]bool{}
 	b.cache.mu.Lock()
 	defer b.cache.mu.Unlock()
 	for j := len(miss) - 1; j >= 0; j-- {
 		t := texts[miss[j]]
-		ps := cut(t, b.size())
+		ps := memo.pieces(t, b.size())
 		for q := len(ps) - 1; q >= 0; q-- {
 			p := ps[q]
 			s := t[p.at:p.end]
-			k := textSum(s)
+			k := memo.sum(s)
 			if seen[k] {
 				continue
 			}
@@ -1040,4 +1167,17 @@ func (c *lru) place(k [32]byte, fs []redact.Found) {
 	c.slots[i].entry = entry{k, fs}
 	c.toFront(i)
 	c.m[k] = i
+}
+
+// A batch becomes visible to partial() only after every chunk finishes.
+// Near the existing deadline, commit smaller groups to the same cache.
+// Never interrupt a chunk or alter which texts are joined into one.
+func fitReadBatch(limit int, perChunk, remaining time.Duration) int {
+	if limit < 16 || perChunk <= 0 || remaining >= time.Duration(limit)*perChunk {
+		return limit
+	}
+	// Leave room for variable token density. Keep the final group large
+	// enough to use one device launch efficiently.
+	n := int(max(0, remaining) / perChunk)
+	return min(limit, max(8, n/8*8))
 }

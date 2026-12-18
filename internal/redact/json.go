@@ -1654,17 +1654,21 @@ func MaskJSON(body []byte, o Options) ([]byte, int) {
 			}
 			return s
 		}); ok {
-			o = withModel(o, texts)
+			o = modelAndRules(o, texts)
 		} else {
 			read = nil
 		}
 	}
 	total := 0
 	var seen []string // value, placeholder, value, placeholder…
-	put := func(kind, v string) string {
-		p := o.put()(kind, v)
-		seen = append(seen, v, p)
-		return p
+	put := o.put()
+	if len(signed) > 0 {
+		replace := put
+		put = func(kind, v string) string {
+			p := replace(kind, v)
+			seen = append(seen, v, p)
+			return p
+		}
 	}
 	// the definitions after the rest, so a value the model found in what
 	// is said is masked in them too, as known
@@ -1878,4 +1882,54 @@ func base32Lower(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// The rule memo contains only input-derived positions. Populate it while the
+// model runs, never calling placeholder, reporting or model callbacks here.
+// Final masking still looks up every text with its actual options and day,
+// including any unescaped view, so eviction cannot omit a check.
+var rulePrefetch = make(chan struct{}, 2)
+
+func modelAndRules(o Options, texts []string) Options {
+	if !o.sent || (!o.Personal && !o.Secrets) || len(texts) < 4 {
+		return withModel(o, texts)
+	}
+	size := 0
+	for _, s := range texts {
+		if len(s) >= ruleMemoMin {
+			size += len(s)
+		}
+		if size >= 64<<10 {
+			break
+		}
+	}
+	if size < 64<<10 {
+		return withModel(o, texts)
+	}
+	select {
+	case rulePrefetch <- struct{}{}:
+	default:
+		return withModel(o, texts)
+	}
+	done := make(chan struct{})
+	stop := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { <-rulePrefetch }()
+		// A failed speculative lookup must be repeated by normal masking,
+		// in the caller's recovery scope. memoRules inserts only after success.
+		defer func() { _ = recover() }()
+		for _, s := range texts {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if len(s) >= ruleMemoMin && len(s) <= 128<<10 {
+				ruleSpans(s, o)
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	return withModel(o, texts)
 }

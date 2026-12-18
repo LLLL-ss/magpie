@@ -137,7 +137,7 @@ var zhRoles = []string{"客户", "联系人", "作者", "提交者", "审核人"
 
 // zhBefore are words that take a person after them (给张伟, 问李娜), so
 // a name after them is one where something after it says so too.
-var zhBefore = []string{"给", "找", "问", "让", "告诉", "通知", "联系", "抄送", "转给", "交给", "一下", "叫", "和", "与", "跟", "说", "请", "我是", "他是", "她是"}
+var zhBefore = []string{"给", "找", "问", "让", "告诉", "通知", "联系", "抄送", "转给", "交给", "一下", "叫", "和", "与", "跟", "说", "请", "我是", "他是", "她是", "助理"}
 
 // zhAfter are words that follow a person (张伟先生, 马云说, 张三反馈).
 var zhAfter = []string{"先生", "女士", "小姐", "老师", "同学", "同志", "经理", "总监", "主任", "师傅", "医生", "律师", "教授", "博士", "说", "讲", "表示", "认为", "反馈", "提到", "提交", "负责", "告诉", "回复", "发", "打", "明天", "今天", "昨天", "已经", "他", "她"}

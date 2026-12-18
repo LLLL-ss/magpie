@@ -56,6 +56,7 @@ func TestTakeHoldsOnlyWhatIsFree(t *testing.T) {
 
 // Texts read at once, sharing the cores, find what each finds alone.
 func TestFindsAtOnceReadAsOneAtATime(t *testing.T) {
+	t.Setenv("MAGPIE_GUARD_CUDA", "off") // This test exercises the CPU kernels.
 	m, err := Load(dir(t))
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +117,7 @@ func TestParallelCarriesAPanic(t *testing.T) {
 // on the window's goroutine, and gives back the cores it held, so the
 // reads after it still get them.
 func TestFindCarriesAWindowsPanic(t *testing.T) {
+	t.Setenv("MAGPIE_GUARD_CUDA", "off") // This test exercises the CPU kernels.
 	m, err := Load(dir(t))
 	if err != nil {
 		t.Fatal(err)

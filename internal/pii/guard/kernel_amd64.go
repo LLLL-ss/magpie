@@ -19,6 +19,9 @@ func mix32(c, p, v *float32, n int)
 func dot4avx2(a, b *int8, k int, out *[4]int32)
 
 //go:noescape
+func dot4vnni(a *uint8, b *int8, k int, out *[4]int32)
+
+//go:noescape
 func scoresAVX2(q, kt *float32, np int, out *float32)
 
 //go:noescape
@@ -51,8 +54,47 @@ var useAVX2 = cpu.X86.HasAVX2
 
 func init() { pickKernels() }
 
+func selectPacked() {
+	mixPair = nil
+	tiles, packedQuant, fastMax, packedRange = nil, nil, nil, nil
+	if useAVX2 && cpu.X86.HasAVXVNNI {
+		tiles = projectTiles
+		mixPair = mixPairAVX
+		packedQuant = quantAVX
+		fastMax = maxAVX
+		packedRange = rangeAVX
+		mixFast = func(c *[32]float32, p, v []float32) {
+			if len(p) == 0 {
+				return
+			}
+			_ = v[32*len(p)-1]
+			mixAVX(c, &p[0], &v[0], len(p))
+		}
+	}
+}
+
+//go:noescape
+func mixAVX(c *[32]float32, p, v *float32, n int)
+
+//go:noescape
+func tile6(q *byte, w *int8, k int, out *float32, stride int, sums *int32, scale *float32, xs float32, xz int32)
+
+func projectTiles(m *qmat, out []float32, q []byte, rows, t int, xs float32, xz int32) {
+	// The last partial tile overlaps a full one in the same worker.
+	// Columns, not rows, are partitioned between workers.
+	parallel(t, m.n/16, func(lo, hi int) {
+		for j := lo * 16; j < hi*16; j += 16 {
+			for i := 0; i < rows; i += 6 {
+				row := min(i, rows-6)
+				tile6(&q[row*m.k], &m.packed[j*m.k], m.k, &out[row*m.n+j], 4*m.n, &m.sum[j], &m.scale[j], xs, xz)
+			}
+		}
+	})
+}
+
 // pickKernels sets the fast kernels for this CPU.
 func pickKernels() {
+	defer selectPacked()
 	dot4fast = func(a, b []int8, out *[4]int32) {
 		_ = b[4*len(a)-1]
 		dot4sse(&a[0], &b[0], len(a), out)
@@ -65,7 +107,7 @@ func pickKernels() {
 		_ = v[32*len(p)-1]
 		mix32(&c[0], &p[0], &v[0], len(p))
 	}
-	expSubFast, geluFast = nil, nil
+	expSubFast, geluFast, dot4unsigned = nil, nil, nil
 	// AVX2 (Haswell, Zen and later): twice the lanes for the int8 dot
 	// products, the scores, the softmax's exponentials and the GELU, where
 	// a 2-core server read 4 KB of a tool result in about 4 s on SSE2
@@ -76,6 +118,12 @@ func pickKernels() {
 	dot4fast = func(a, b []int8, out *[4]int32) {
 		_ = b[4*len(a)-1]
 		dot4avx2(&a[0], &b[0], len(a), out)
+	}
+	if cpu.X86.HasAVXVNNI {
+		dot4unsigned = func(a []uint8, b []int8, out *[4]int32) {
+			_ = b[4*len(a)-1]
+			dot4vnni(&a[0], &b[0], len(a), out)
+		}
 	}
 	scoresFast = func(q *[32]float32, kt []float32, out []float32) {
 		_ = kt[32*len(out)-1]
@@ -89,3 +137,15 @@ func pickKernels() {
 		geluAVX2(&row[0], &bias[0], &smooth[0], len(row), &avxK)
 	}
 }
+
+//go:noescape
+func quantAVX(x *float32, q *byte, n int, scale float32, zp int32)
+
+//go:noescape
+func rangeAVX(x *float32, n int, lo, hi *[8]float32) bool
+
+//go:noescape
+func maxAVX(x *float32, n int, hi *[8]float32) bool
+
+//go:noescape
+func mixPairAVX(dst *[64]float32, a, b, v *float32, n int, left, right float32)

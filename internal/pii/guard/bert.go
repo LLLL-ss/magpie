@@ -26,11 +26,12 @@ const (
 // qmat is a quantized weight [k, n], kept by column (w[c*k : c*k+k]) so
 // that each output is one contiguous dot product.
 type qmat struct {
-	k, n  int
-	w     []int8
-	scale []float32
-	zp    []int32
-	sum   []int32 // each column's sum of w
+	packed []int8 // groups of sixteen columns for the AVX-VNNI path
+	k, n   int
+	w      []int8
+	scale  []float32
+	zp     []int32
+	sum    []int32 // each column's sum of w
 	// src is w as the model has it, [k, n_i] by row, until fillMats
 	// lays it out
 	src [][]byte
@@ -184,45 +185,129 @@ func loadNet(path string) (*net, error) {
 		return nil, missing
 	}
 	fillMats(path+".prep", nt.mats())
+	if tiles != nil {
+		for _, m := range nt.mats() {
+			m.prepareTiles()
+		}
+	}
 	return nt, nil
+}
+
+// tiles is set only on CPUs with AVX-VNNI. All columns must have
+// zero weight offsets. Other quantizations keep their general kernel.
+var tiles func(m *qmat, out []float32, q []byte, rows, t int, xs float32, xz int32)
+
+func (m *qmat) zeroOffsets() bool {
+	for _, v := range m.zp {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+func (m *qmat) prepareTiles() {
+	m.packed = nil
+	if m.k <= 0 || m.k%32 != 0 || m.n%16 != 0 {
+		return
+	}
+	if !m.zeroOffsets() {
+		return
+	}
+	m.packed = make([]int8, len(m.w))
+	for col := 0; col < m.n; col += 16 {
+		for i := 0; i < m.k; i += 4 {
+			for j := 0; j < 16; j++ {
+				a := (col+j)*m.k + i
+				b := col*m.k + i*16 + 4*j
+				copy(m.packed[b:b+4], m.w[a:a+4])
+			}
+		}
+	}
+}
+
+var packedRange func(*float32, int, *[8]float32, *[8]float32) bool
+var packedQuant func(*float32, *byte, int, float32, int32)
+
+func quantRange(x []float32) (float32, float32) {
+	if packedRange != nil && len(x) >= 32 && len(x)%32 == 0 {
+		var l, h [8]float32
+		if packedRange(&x[0], len(x), &l, &h) {
+			lo, _ := rangeOf(l[:])
+			_, hi := rangeOf(h[:])
+			return lo, hi
+		}
+	}
+	return rangeOf(x)
 }
 
 // quant is DynamicQuantizeLinear: x as uint8 over its range (0 always in
 // it), with its scale and zero point, as ONNX Runtime computes them.
-func quant(x []float32) (q []uint8, scale float32, zp int32) {
-	lo, hi := rangeOf(x)
+func quant(x []float32, q []uint8) (scale float32, zp int32) {
+	lo, hi := quantRange(x)
 	scale = float32(1)
 	if hi != lo {
 		scale = (hi - lo) / 255
 	}
 	z := min(float32(255), max(float32(0), 0-lo/scale))
 	zp = int32(math.RoundToEven(float64(z)))
-	q = make([]uint8, len(x))
+	if packedQuant != nil && len(x) >= 32 && len(x)%32 == 0 && scale > 0 && !math.IsInf(float64(scale), 0) {
+		_ = q[len(x)-1]
+		packedQuant(&x[0], &q[0], len(x), scale, zp)
+		return scale, zp
+	}
 	for i, v := range x {
 		r := int32(math.RoundToEven(float64(v/scale))) + zp
 		q[i] = uint8(min(255, max(0, r)))
 	}
-	return q, scale, zp
+	return scale, zp
 }
 
-// matmul is x [rows, m.k] quantized, times m: float32(Σ (x-xz)(w-wz)) *
-// (xs*ws), as MatMulInteger, Cast and Mul do it, in out [rows, m.n], over
-// t goroutines. The
-// kernels take int8 on both sides, so x's uint8 q goes as q-128, and
-// Σ q·w = Σ (q-128)·w + 128·Σ w.
+// Scratch belongs to one inference. The layer loop finishes each parallel
+// operation before reusing the bytes or the output of its last consumer.
+type matrixScratch struct {
+	q      []uint8
+	signed []int8
+	sums   []int32
+}
+
 func (m *qmat) matmul(x []float32, rows, t int) []float32 {
-	q, xs, xz := quant(x)
-	s := make([]int8, len(q))
-	xsum := make([]int32, rows)
+	out := make([]float32, rows*m.n)
+	m.mulInto(out, x, rows, t, &matrixScratch{})
+	return out
+}
+
+// mulInto is x [rows, m.k] quantized, times m: float32(Σ (x-xz)(w-wz)) *
+// (xs*ws), as MatMulInteger, Cast and Mul do it, in out [rows, m.n], over
+// t goroutines. Only signed kernels need to shift x's uint8 q by 128:
+// Σ q·w = Σ (q-128)·w + 128·Σ w.
+func (m *qmat) mulInto(out, x []float32, rows, t int, tmp *matrixScratch) {
+	tmp.q = slices.Grow(tmp.q[:0], len(x))[:len(x)]
+	q := tmp.q
+	xs, xz := quant(x, q)
+	if len(m.packed) > 0 && tiles != nil && rows >= 6 && m.zeroOffsets() {
+		tiles(m, out, q, rows, t, xs, xz)
+		return
+	}
+	unsigned := dot4unsigned != nil && m.k > 0 && m.k%32 == 0 && m.n%4 == 0
+	var s []int8
+	var shift int32
+	if !unsigned {
+		shift = 128
+		tmp.signed = slices.Grow(tmp.signed[:0], len(q))[:len(q)]
+		s = tmp.signed
+		for i, v := range q {
+			s[i] = int8(int32(v) - shift)
+		}
+	}
+	tmp.sums = slices.Grow(tmp.sums[:0], rows)[:rows]
+	xsum := tmp.sums
 	for r := 0; r < rows; r++ {
 		var sum int32
-		for i, v := range q[r*m.k : r*m.k+m.k] {
+		for _, v := range q[r*m.k : r*m.k+m.k] {
 			sum += int32(v)
-			s[r*m.k+i] = int8(int32(v) - 128)
 		}
 		xsum[r] = sum
 	}
-	out := make([]float32, rows*m.n)
 	groups := (m.n + 3) / 4
 	parallel(t, groups, func(g0, g1 int) {
 		var acc [4]int32
@@ -230,24 +315,25 @@ func (m *qmat) matmul(x []float32, rows, t int) []float32 {
 			c0 := 4 * g
 			nc := min(4, m.n-c0)
 			for r := 0; r < rows; r++ {
-				a := s[r*m.k : r*m.k+m.k]
-				if nc == 4 {
-					dot4(a, m.w[c0*m.k:(c0+4)*m.k], &acc)
+				start := r * m.k
+				if unsigned {
+					dot4unsigned(q[start:start+m.k], m.w[c0*m.k:(c0+4)*m.k], &acc)
+				} else if nc == 4 {
+					dot4(s[start:start+m.k], m.w[c0*m.k:(c0+4)*m.k], &acc)
 				} else {
 					for j := 0; j < nc; j++ {
-						acc[j] = dot(a, m.w[(c0+j)*m.k:(c0+j+1)*m.k])
+						acc[j] = dot(s[start:start+m.k], m.w[(c0+j)*m.k:(c0+j+1)*m.k])
 					}
 				}
 				for j := 0; j < nc; j++ {
 					c := c0 + j
 					wz := m.zp[c]
-					v := acc[j] + 128*m.sum[c] - wz*xsum[r] - xz*m.sum[c] + int32(m.k)*xz*wz
+					v := acc[j] + (shift-xz)*m.sum[c] - wz*(xsum[r]-int32(m.k)*xz)
 					out[r*m.n+c] = float32(v) * (xs * m.scale[c])
 				}
 			}
 		}
 	})
-	return out
 }
 
 // parallel calls f over [0, n) in t parts at once; a panic in one is
@@ -341,25 +427,36 @@ func (nt *net) encode(x []float32, n, procs int) []float32 {
 // hidden is the encoder's last hidden state for embeddings x of n tokens,
 // [n, hidden], over procs goroutines.
 func (nt *net) hidden(x []float32, n, procs int) []float32 {
+	// QKV is dead after attention, so the larger intermediate projection
+	// can reuse its space. Each residual stays live until its skipNorm.
+	h := make([]float32, n*inter)
+	qkv := h[:n*3*hidden]
+	ctx := make([]float32, n*hidden)
+	a := make([]float32, n*hidden)
+	o := make([]float32, n*hidden)
+	np := (n + 15) &^ 15
+	kt := make([]float32, hidden*np)
+	v := make([]float32, n*hidden)
+	var tmp matrixScratch
 	for i := range nt.layers {
 		l := &nt.layers[i]
-		qkv := l.qkv.matmul(x, n, procs)
+		l.qkv.mulInto(qkv, x, n, procs, &tmp)
 		for t := 0; t < n; t++ {
 			row := qkv[t*3*hidden : t*3*hidden+3*hidden]
 			for i, b := range l.qkvBias {
 				row[i] += b
 			}
 		}
-		ctx := attention(qkv, n, procs)
-		a := l.attnOut.matmul(ctx, n, procs)
+		attention(ctx, qkv, kt, v, n, np, procs)
+		l.attnOut.mulInto(a, ctx, n, procs, &tmp)
 		skipNorm(a, x, n, l.attnBias, l.ln1w, l.ln1b)
 		x = a
-		h := l.up.matmul(x, n, procs)
+		l.up.mulInto(h, x, n, procs, &tmp)
 		for t := 0; t < n; t++ {
 			row := h[t*inter : t*inter+inter]
 			geluRow(row, l.upBias, l.smooth)
 		}
-		o := l.down.matmul(h, n, procs)
+		l.down.mulInto(o, h, n, procs, &tmp)
 		skipNorm(o, x, n, l.downBias, l.ln2w, l.ln2b)
 		x = o
 	}
@@ -378,25 +475,33 @@ func skipNorm(out, skip []float32, rows int, bias, w, b []float32) {
 	layerNorm(out, rows, w, b)
 }
 
+var mixPair func(*[64]float32, *float32, *float32, *float32, int, float32, float32)
+var fastMax func(*float32, int, *[8]float32) bool
+
+func attentionMax(x []float32) float32 {
+	if fastMax != nil && len(x) >= 32 {
+		n := len(x) &^ 7
+		var hi [8]float32
+		if fastMax(&x[0], n, &hi) {
+			return max(maxOf(hi[:]), maxOf(x[n:]))
+		}
+	}
+	return maxOf(x)
+}
+
 // attention is the self-attention of qkv [n, 3*hidden] (Q, K, V side by
 // side, each head's 32 columns together), every token seeing every other.
 // It runs over procs goroutines.
-func attention(qkv []float32, n, procs int) []float32 {
+func attention(ctx, qkv, kt, v []float32, n, np, procs int) {
 	const d = hidden / heads
 	scale := float32(1 / math.Sqrt(d))
-	ctx := make([]float32, n*hidden)
-	// Each head's q and v laid out [n][d], and its k transposed, [d][np]
+	// Each head's v laid out [n][d], and its k transposed, [d][np]
 	// with np = n rounded up to 16 (the rest zero), so the kernels read
 	// contiguous rows.
-	np := (n + 15) &^ 15
-	q := make([]float32, heads*n*d)
-	kt := make([]float32, heads*d*np)
-	v := make([]float32, heads*n*d)
 	for t := 0; t < n; t++ {
 		row := qkv[t*3*hidden : t*3*hidden+3*hidden]
 		for h := 0; h < heads; h++ {
 			o := (h*n + t) * d
-			copy(q[o:o+d], row[h*d:h*d+d])
 			copy(v[o:o+d], row[2*hidden+h*d:2*hidden+h*d+d])
 			for i, x := range row[hidden+h*d : hidden+h*d+d] {
 				kt[(h*d+i)*np+t] = x
@@ -404,29 +509,55 @@ func attention(qkv []float32, n, procs int) []float32 {
 		}
 	}
 	parallel(procs, heads*n, func(a, b int) {
-		p := make([]float32, np)
-		var qs, c [d]float32
-		for j := a; j < b; j++ {
+		p := make([]float32, 2*np)
+		var qs [d]float32
+		var c [64]float32
+		for j := a; j < b; {
 			h, t := j/n, j%n
-			for i, x := range q[(h*n+t)*d : (h*n+t)*d+d] {
-				qs[i] = x * scale
+			pair := mixPair != nil && t+1 < n && j+1 < b
+			count := 1
+			if pair {
+				count = 2
 			}
-			scores(&qs, kt[h*d*np:(h+1)*d*np], p)
-			ps := p[:n]
-			mx := maxOf(ps)
-			expSub(ps, mx)
-			var sum float32
-			for _, e := range ps {
-				sum += e
+			for r := 0; r < count; r++ {
+				start := (t+r)*3*hidden + h*d
+				for i, x := range qkv[start : start+d] {
+					qs[i] = x * scale
+				}
+				out := p[r*np : (r+1)*np]
+				scores(&qs, kt[h*d*np:(h+1)*d*np], out)
+				ps := out[:n]
+				mx := attentionMax(ps)
+				expSub(ps, mx)
+				if !pair {
+					var sum float32
+					for _, e := range ps {
+						sum += e
+					}
+					inv := 1 / sum
+					for u := range ps {
+						ps[u] *= inv
+					}
+				}
 			}
-			inv := 1 / sum
-			for u := range ps {
-				ps[u] *= inv
+			values := v[h*n*d : (h+1)*n*d]
+			if pair {
+				// Preserve the order of each reduction. Independent chains
+				// can run together. Scale in registers during the mix.
+				var left, right float32
+				for u, e := range p[:n] {
+					left += e
+					right += p[np+u]
+				}
+				mixPair(&c, &p[0], &p[np], &values[0], n, 1/left, 1/right)
+				copy(ctx[(t+1)*hidden+h*d:], c[d:])
+			} else {
+				first := (*[d]float32)(c[:d])
+				*first = [d]float32{}
+				mix(first, p[:n], values)
 			}
-			c = [d]float32{}
-			mix(&c, ps, v[h*n*d:(h+1)*n*d])
-			copy(ctx[t*hidden+h*d:t*hidden+h*d+d], c[:])
+			copy(ctx[t*hidden+h*d:], c[:d])
+			j += count
 		}
 	})
-	return ctx
 }

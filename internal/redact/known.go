@@ -472,6 +472,17 @@ type pooledHMAC struct {
 
 var sentHMACPool sync.Pool
 
+func borrowHMAC() *pooledHMAC {
+	curKey := key()
+	ph, _ := sentHMACPool.Get().(*pooledHMAC)
+	if ph == nil || !bytes.Equal(ph.key, curKey) {
+		ph = &pooledHMAC{h: hmac.New(sha256.New, curKey), key: bytes.Clone(curKey)}
+	} else {
+		ph.h.Reset()
+	}
+	return ph
+}
+
 func appendSentHeader(b []byte, what byte, o Options) []byte {
 	b = strconv.AppendInt(b, int64(what), 10)
 	b = append(b, 0)
@@ -524,13 +535,7 @@ func sentSpans(what byte, s string, o Options, find func() []span) []span {
 		// finds now, wherever it goes
 		return find()
 	}
-	curKey := key()
-	ph, _ := sentHMACPool.Get().(*pooledHMAC)
-	if ph == nil || !bytes.Equal(ph.key, curKey) {
-		ph = &pooledHMAC{h: hmac.New(sha256.New, curKey), key: bytes.Clone(curKey)}
-	} else {
-		ph.h.Reset()
-	}
+	ph := borrowHMAC()
 	var hdr [256]byte
 	ph.h.Write(appendSentHeader(hdr[:0], what, o))
 	if len(s) > 0 {

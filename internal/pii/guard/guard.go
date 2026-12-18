@@ -3,7 +3,8 @@
 // and English text: its int8 ONNX model (37 MB) read by onnx.go and run
 // by bert.go on the CPU in Go, on an Apple silicon Mac by CoreML
 // (coreml.go), or on Windows or Linux with an Intel NPU by Level Zero
-// (npu.go), its tokenizer by tokenizer.go. Nothing is started.
+// (npu.go), or on Windows sm_120 via the CUDA driver. Its tokenizer
+// is in tokenizer.go. Nothing is started.
 package guard
 
 import (
@@ -12,6 +13,7 @@ import (
 	"math"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -30,11 +32,24 @@ var labels = []string{"O",
 // Files are the model's files Load reads, in its folder.
 var Files = []string{"model_int8.onnx", "model_int8.onnx_data", "tokenizer.json"}
 
+// The optional Windows accelerator returns nil on driver failure. The same
+// model, threshold and tokenizer are used when falling back to the CPU.
+type cudaEngine interface {
+	read([]int) []float32
+	readBatch([][]int) [][]float32
+	active() bool
+	close()
+}
+
+var openCUDA func(*net) (cudaEngine, error)
+
 // Model is the model, loaded.
 type Model struct {
-	tok *tokenizer
-	net *net
-	ml  *coreml.Model // nil where CoreML isn't, or couldn't be made
+	gpu    cudaEngine
+	gpuErr error
+	tok    *tokenizer
+	net    *net
+	ml     *coreml.Model // nil where CoreML isn't, or couldn't be made
 	// MLErr is why CoreML isn't used, on a Mac.
 	MLErr error
 	// mlFail is why CoreML's last read failed and bert.go read the window
@@ -69,6 +84,12 @@ func (m *Model) Backend() (via, device string, err error) {
 			return "", "CPU", errors.New(*e)
 		}
 		return "Level Zero", m.npu.Device, nil
+	}
+	if m.gpu != nil && m.gpu.active() {
+		return "CUDA", "GPU", nil
+	}
+	if m.gpuErr != nil {
+		return "", "CPU", m.gpuErr
 	}
 	if coreml.Available {
 		return "", "CPU", m.MLErr
@@ -129,6 +150,9 @@ func Load(dir string) (*Model, error) {
 			}
 		}
 	}
+	if m.ml == nil && m.npu == nil && openCUDA != nil {
+		m.gpu, m.gpuErr = openCUDA(nt)
+	}
 	return m, nil
 }
 
@@ -137,6 +161,9 @@ func Load(dir string) (*Model, error) {
 // is read on the CPU. Whoever loaded the model closes it when it lets the
 // model go; nothing closes it on the garbage collector's say (#9335).
 func (m *Model) Close() {
+	if m.gpu != nil {
+		m.gpu.close()
+	}
 	if m.ml != nil {
 		m.ml.Close()
 	}
@@ -169,6 +196,11 @@ func (m *Model) logits(ids []int, procs int) []float32 {
 		case !errors.Is(err, levelzero.ErrClosed):
 			e := err.Error()
 			m.npuFail.Store(&e)
+		}
+	}
+	if m.gpu != nil && len(ids) >= 16 {
+		if lg := m.gpu.read(ids); lg != nil {
+			return lg
 		}
 	}
 	if procs == 0 { // CoreML's reader: a core of cores, and all that are free
@@ -212,6 +244,193 @@ func give(n int) {
 	}
 }
 
+const batchLimit = 8
+
+// BatchSize returns a bounded number of independent texts the model
+// can process in one pass. CPU scheduling stays one chunk at a time.
+func (m *Model) BatchSize() int {
+	if m.gpu != nil && m.gpu.active() {
+		return batchLimit
+	}
+	return 1
+}
+
+// ReadSize also batches independent CPU windows on AVX-VNNI machines.
+// Single-window reads retain the original core limit.
+func (m *Model) ReadSize() int {
+	if m.gpu != nil && m.gpu.active() {
+		return 32
+	}
+	if m.gpu == nil && m.ml == nil && m.npu == nil && tiles != nil && len(m.net.layers[0].qkv.packed) != 0 {
+		return min(32, 2*cap(batchSlots))
+	}
+	return m.BatchSize()
+}
+
+// Limit the independent CPU workers across concurrent batches. Never
+// hold these slots while acquiring the single-read worker pool.
+// A pair of extra slots on 32-thread hosts avoids a third wave for
+// 33-36 window tails. Retain the CPU-only worker ceiling.
+var batchSlots = make(chan struct{}, min(18, max(1, runtime.GOMAXPROCS(0)*9/16)))
+
+func (m *Model) cpuWindows(batch [][]int) [][]float32 {
+	out := make([][]float32, len(batch))
+	var wg sync.WaitGroup
+	var c carried
+	// Start expensive windows first to avoid ending a batch on one long tail.
+	order := make([]int, len(batch))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool { return len(batch[order[i]]) > len(batch[order[j]]) })
+	var next atomic.Int32
+	workers := cap(batchSlots)
+	if m.gpu == nil || len(batch) <= 32 {
+		workers = min(workers, 16)
+	}
+	for range min(len(batch), workers) {
+		batchSlots <- struct{}{}
+		wg.Go(func() {
+			defer c.catch()
+			defer func() { <-batchSlots }()
+			for index := int(next.Add(1)) - 1; index < len(order); index = int(next.Add(1)) - 1 {
+				i := order[index]
+				out[i] = m.net.logits(batch[i], 1)
+			}
+		})
+	}
+	wg.Wait()
+	c.rethrow()
+	return out
+}
+
+// FindBatch keeps window and text boundaries unchanged.
+func (m *Model) FindBatch(texts []string) [][]Span {
+	var read BatchReader
+	return read.Find(m, texts)
+}
+
+// BatchReader belongs to the single worker reading one request. Exact
+// token windows can recur after normalization even in distinct chunks.
+// Reuse only their model outputs. Each text owns its byte offsets, overlap
+// decisions and decoded spans. Nothing is saved after the request.
+type BatchReader struct {
+	model  *Model
+	scores map[string]*prediction
+	keys   []string
+	next   int
+}
+
+// windowKey includes both boundary tokens. Every id is below vocabSize.
+func windowKey(ids []int) string {
+	var buf [2 * maxPos]byte
+	for i, id := range ids {
+		if uint(id) >= vocabSize {
+			panic("invalid token id")
+		}
+		buf[2*i], buf[2*i+1] = byte(id), byte(id>>8)
+	}
+	return string(buf[:2*len(ids)])
+}
+
+// Find reads successive batches on the same goroutine. Clear any old
+// window outputs on a model reload, including after a stop.
+func (r *BatchReader) Find(m *Model, texts []string) [][]Span {
+	out := make([][]Span, len(texts))
+	limit := m.ReadSize()
+	if m.gpu != nil && limit > 1 {
+		limit = 128
+	}
+	if len(texts) == 0 || limit == 1 {
+		for i, s := range texts {
+			out[i] = m.Find(s)
+		}
+		return out
+	}
+	if r.model != m {
+		*r = BatchReader{model: m, scores: make(map[string]*prediction), keys: make([]string, windowHistory)}
+	}
+	type plan struct {
+		tokens []token
+		starts []int
+		scores []*prediction
+	}
+	plans := make([]plan, len(texts))
+	var batch [][]int
+	var dest []*prediction
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		var found [][]float32
+		if m.gpu != nil {
+			found = m.hybridWindows(batch)
+		} else {
+			found = m.cpuWindows(batch)
+		}
+		for i, ids := range batch {
+			var lg []float32
+			if len(found) == len(batch) {
+				lg = found[i]
+			} else {
+				lg = m.logits(ids, 0)
+			}
+			*dest[i] = summarize(lg)
+		}
+		batch = batch[:0]
+		dest = dest[:0]
+	}
+	// Only this call owns the token slices. Limit parallelism across
+	// concurrent requests with the same budget as CPU inference.
+	var next atomic.Int32
+	var wg sync.WaitGroup
+	var c carried
+	workers := take(min(Cores(), len(texts)))
+	for range workers {
+		wg.Go(func() {
+			defer c.catch()
+			defer give(1)
+			memo := make(map[string][]token, 128)
+			for i := int(next.Add(1)) - 1; i < len(texts); i = int(next.Add(1)) - 1 {
+				plans[i].tokens = m.tok.encodeWith(texts[i], memo)
+			}
+		})
+	}
+	wg.Wait()
+	c.rethrow()
+	for i := range texts {
+		p := &plans[i]
+		p.starts = windowStarts(len(p.tokens))
+		p.scores = make([]*prediction, len(p.starts))
+		for j, start := range p.starts {
+			ids := windowIDs(p.tokens, start)
+			key := windowKey(ids)
+			if prior := r.scores[key]; prior != nil {
+				p.scores[j] = prior
+				continue
+			}
+			delete(r.scores, r.keys[r.next])
+			r.keys[r.next] = key
+			r.next = (r.next + 1) % len(r.keys)
+			slot := new(prediction)
+			r.scores[key] = slot
+			p.scores[j] = slot
+			batch = append(batch, ids)
+			dest = append(dest, slot)
+			if len(batch) == limit {
+				flush()
+			}
+		}
+	}
+	flush()
+	for i, p := range plans {
+		if len(p.tokens) > 0 {
+			out[i] = labelPredictions(p.tokens, p.starts, p.scores)
+		}
+	}
+	return out
+}
+
 // Find is what the model finds in text, at Floor, each span with its score.
 // A text longer than a window is read a window at a time, overlapping.
 // On the CPU those windows are read at once, one a core (of Cores()): a
@@ -227,25 +446,10 @@ func (m *Model) Find(text string) []Span {
 	if n == 0 {
 		return nil
 	}
-	var starts []int
-	for start := 0; ; start = start + window - overlap {
-		starts = append(starts, start)
-		if start+window >= n {
-			break
-		}
-	}
+	starts := windowStarts(n)
 	lgs := make([][]float32, len(starts))
-	ids := func(w int) []int {
-		start := starts[w]
-		end := min(start+window, n)
-		ids := make([]int, 0, end-start+2)
-		ids = append(ids, 0)
-		for _, t := range toks[start:end] {
-			ids = append(ids, t.id)
-		}
-		return append(ids, 2)
-	}
-	if m.ml != nil || m.npu != nil {
+	ids := func(w int) []int { return windowIDs(toks, starts[w]) }
+	if m.ml != nil || m.npu != nil || m.gpu != nil && m.gpu.active() {
 		for w := range starts {
 			lgs[w] = m.logits(ids(w), 0)
 		}
@@ -269,34 +473,111 @@ func (m *Model) Find(text string) []Span {
 		wg.Wait()
 		c.rethrow()
 	}
+	return labelWindows(toks, starts, lgs)
+}
+
+func windowStarts(n int) []int {
+	var starts []int
+	for start := 0; start < n; start += window - overlap {
+		starts = append(starts, start)
+		if start+window >= n {
+			break
+		}
+	}
+	return starts
+}
+func windowIDs(toks []token, start int) []int {
+	end := min(start+window, len(toks))
+	ids := make([]int, 1, end-start+2)
+	for _, t := range toks[start:end] {
+		ids = append(ids, t.id)
+	}
+	return append(ids, 2)
+}
+
+// A request can revisit a token window hundreds of chunks later. Keep
+// the winning tags and exact float64 probabilities, never the padded
+// classifier transfer or the original text. The overwhelmingly common
+// all-O window needs no probability storage.
+const windowHistory = 512
+
+type prediction struct {
+	tag  []byte
+	prob []float64
+}
+
+func winner(row []float32) (byte, float64) {
+	best, mx := 0, row[0]
+	for c, v := range row {
+		if v > mx {
+			best, mx = c, v
+		}
+	}
+	if best == 0 {
+		return 0, 0
+	}
+	var sum float64
+	for _, v := range row {
+		sum += math.Exp(float64(v - mx))
+	}
+	return byte(best), 1 / sum
+}
+
+func summarize(lg []float32) prediction {
+	k := len(labels)
+	n := len(lg)/k - 2
+	var p prediction
+	for i := range n {
+		row := lg[(i+1)*k : (i+2)*k]
+		tag, prob := winner(row)
+		if tag == 0 {
+			continue
+		}
+		if p.tag == nil {
+			p.tag = make([]byte, n)
+			p.prob = make([]float64, n)
+		}
+		p.tag[i], p.prob[i] = tag, prob
+	}
+	return p
+}
+
+func labelPredictions(toks []token, starts []int, windows []*prediction) []Span {
+	return mergeWindows(toks, starts, func(w, i int) (byte, float64) {
+		p := windows[w]
+		if p.tag == nil {
+			return 0, 0
+		}
+		return p.tag[i], p.prob[i]
+	})
+}
+func labelWindows(toks []token, starts []int, lgs [][]float32) []Span {
+	k := len(labels)
+	return mergeWindows(toks, starts, func(w, i int) (byte, float64) {
+		return winner(lgs[w][(i+1)*k : (i+2)*k])
+	})
+}
+
+func mergeWindows(toks []token, starts []int, at func(int, int) (byte, float64)) []Span {
+	n := len(toks)
 	lab := make([]int, n)
 	prob := make([]float64, n)
 	margin := make([]int, n)
 	for i := range margin {
 		margin[i] = -1
 	}
-	k := len(labels)
+
 	for w, start := range starts {
 		end := min(start+window, n)
-		lg := lgs[w]
+
 		for i := 0; i < end-start; i++ {
 			j := start + i
 			mg := min(i, end-start-1-i)
 			if mg <= margin[j] {
 				continue
 			}
-			row := lg[(i+1)*k : (i+2)*k]
-			best, mx := 0, row[0]
-			for c, v := range row {
-				if v > mx {
-					best, mx = c, v
-				}
-			}
-			var sum float64
-			for _, v := range row {
-				sum += math.Exp(float64(v - mx))
-			}
-			margin[j], lab[j], prob[j] = mg, best, 1/sum
+			tag, p := at(w, i)
+			margin[j], lab[j], prob[j] = mg, int(tag), p
 		}
 	}
 	return decode(toks, lab, prob)
@@ -354,5 +635,68 @@ func decode(toks []token, lab []int, prob []float64) []Span {
 			out = append(out, s)
 		}
 	}
+	return out
+}
+
+// Sort only the inference jobs. Long windows share the same CUDA launch,
+// while CPU workers can finish short tails during device cooldown.
+func (m *Model) hybridWindows(batch [][]int) [][]float32 {
+	if !m.gpu.active() {
+		return m.cpuWindows(batch)
+	}
+	order := make([]int, len(batch))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool { return len(batch[order[i]]) > len(batch[order[j]]) })
+	jobs := make([][]int, len(order))
+	for i, j := range order {
+		jobs[i] = batch[j]
+	}
+	cut := len(jobs)
+	if cut >= 2*batchLimit && tiles != nil {
+		// Long tails cost more CPU time. Keep GPU launches full for
+		// short tails and allow a partial final tile for dense batches.
+		share := 56
+		if len(jobs[len(jobs)/2]) <= 320 && len(jobs[0]) >= 480 {
+			share = 50
+		}
+		if len(jobs) >= 64 && len(jobs[len(jobs)*3/4]) < 320 {
+			share = 50
+		}
+		if len(jobs) < 48 && len(jobs[0]) < 500 {
+			share = 59
+		}
+		cut = max(batchLimit, (len(jobs)*share+50)/100)
+		if cut%batchLimit <= 2 {
+			cut -= cut % batchLimit
+		}
+		cut = min(len(jobs), max(cut, len(jobs)-3*cap(batchSlots)))
+	}
+	out := make([][]float32, len(batch))
+	var wg sync.WaitGroup
+	var c carried
+	if cut < len(jobs) {
+		wg.Go(func() {
+			defer c.catch()
+			for i, lg := range m.cpuWindows(jobs[cut:]) {
+				out[order[cut+i]] = lg
+			}
+		})
+	}
+	func() {
+		defer wg.Wait()
+		for i := 0; i < cut; i += batchLimit {
+			end := min(i+batchLimit, cut)
+			scores := m.gpu.readBatch(jobs[i:end])
+			if len(scores) != end-i {
+				scores = m.cpuWindows(jobs[i:end])
+			}
+			for j, lg := range scores {
+				out[order[i+j]] = lg
+			}
+		}
+	}()
+	c.rethrow()
 	return out
 }

@@ -82,7 +82,7 @@ const (
 var moreRules = []rule{
 	// US Social Security numbers: 123-45-6789 as it is written, or nine
 	// digits after SSN; in the ranges the SSA gives out
-	{kind: "SSN", cat: "ssn", re: lazyre.New(`\d{3}-\d{2}-\d{4}`), markers: []string{"-"}, bound: alnum + "-", ok: ssnOK},
+	{kind: "SSN", cat: "ssn", near: ssnCandidates, re: lazyre.New(`\d{3}-\d{2}-\d{4}`), markers: []string{"-"}, bound: alnum + "-", ok: ssnOK},
 	{kind: "SSN", cat: "ssn", re: lazyre.New(`(?i:\bssn|\bsocial[ \t]+security(?:[ \t]+(?:number|no\.?|#))?)` + sep + `(?:(?i:is)[ \t]+)?["']?(\d{9}|\d{3} \d{2} \d{4})`),
 		fold: []string{"ssn", "social"}, back: 8, ahead: 80, bound: digits, ok: ssnOK},
 
@@ -104,7 +104,7 @@ var moreRules = []rule{
 
 	// a MAC address, aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff; not a piece of
 	// an IPv6 address or a certificate's fingerprint
-	{kind: "MAC", cat: "mac", re: lazyre.New(`[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}`), bound: alnum + ":-", may: macSeps, ok: macOK},
+	{kind: "MAC", cat: "mac", re: lazyre.New(`[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}`), bound: alnum + ":-", may: macSeps, near: macCandidates, ok: macOK},
 
 	// a serial number after S/N, Serial or 序列号, and a separator; not
 	// "serial port" or Serial.println
@@ -127,33 +127,34 @@ var moreRules = []rule{
 	// as ssh, scp and rsync are given it; git@github.com is no one's; a
 	// package pinned at its version,
 	// js-tokens@4.0.0: in pnpm-lock.yaml, is no login (notPackagePin)
-	{cat: "userhost", groups: []string{"USERNAME", "HOSTNAME"}, groupOK: []func(string) bool{userOK, hostOK}, markers: []string{"@"}, at: notPackagePin,
+	{cat: "userhost", groups: []string{"USERNAME", "HOSTNAME"}, groupOK: []func(string) bool{userOK, hostOK}, markers: []string{"@"}, near: loginLines, at: notPackagePin,
 		re: lazyre.New(`(?m)(?:^|[^A-Za-z0-9._%+-])(` + unixUser + `)@(` + hostRe + `)(?::[~/]|:[ \t]*$|[ \t]+[~/]|[ \t]*[$%#>][ \t]|[ \t]*[$%#>]$)`)},
-	{cat: "userhost", groups: []string{"USERNAME", "HOSTNAME"}, groupOK: []func(string) bool{userOK, hostOK}, markers: []string{"@"}, at: notPackagePin,
-		re: lazyre.New(`(?i:\b(?:ssh|scp|sftp|rsync|mosh|ssh-copy-id))\b[^\n@]{0,80}?[ \t"'](` + unixUser + `)@(` + hostRe + `)`)},
+	{cat: "userhost", groups: []string{"USERNAME", "HOSTNAME"}, groupOK: []func(string) bool{userOK, hostOK}, markers: []string{"@"}, near: loginLines, at: notPackagePin,
+		fold: []string{"ssh", "scp", "sftp", "rsync", "mosh"},
+		re:   lazyre.New(`(?i:\b(?:ssh|scp|sftp|rsync|mosh|ssh-copy-id))\b[^\n@]{0,80}?[ \t"'](` + unixUser + `)@(` + hostRe + `)`)},
 	// hostname: x, HOSTNAME=x, a line with the value alone after it; or
 	// ssh config's HostName x, indented under its Host
 	{kind: "HOSTNAME", cat: "userhost", anyGroup: true, ok: lineHostOK,
 		re: lazyre.New(`(?m)^[ \t]*["']?(?:(?i:host[ \t_-]?name|computer[ \t_-]?name|machine[ \t_-]?name|device[ \t_-]?name)|主机名|主機名|計算機名|コンピュータ名|コンピューター名)["']?` +
 			`[ \t]*[:=：][ \t]*(?:["'](` + hostRe + `)["'][ \t]*[,;]?|(` + hostRe + `))[ \t]*$|^[ \t]+HostName[ \t]+(` + hostRe + `)[ \t]*$`),
-		fold: []string{"name", "主机", "主機", "計算機", "コンピュータ"}},
+		near: leadingFields("host", "computer", "machine", "device", "主机", "主機", "計算機", "コンピュータ"), fold: []string{"name", "主机", "主機", "計算機", "コンピュータ"}},
 	// User: x, USER=x, a line with the name alone after it; or ssh config's
 	// User x, indented under its Host
 	{kind: "USERNAME", cat: "userhost", anyGroup: true, ok: lineUserOK, at: notLineIdent,
 		re: lazyre.New(`(?m)^[ \t]*["']?(?:(?i:user[ \t_-]?name|login[ \t_-]?name|user|login|logname)|用户名|用戶名|ユーザー名)["']?` +
 			`[ \t]*[:=：][ \t]*(?:["'](` + lineUser + `)["'][ \t]*[,;]?|(` + lineUser + `))[ \t]*$|^[ \t]+User[ \t]+(` + lineUser + `)[ \t]*$`),
-		fold: []string{"user", "login", "logname", "用户", "用戶", "ユーザー"}},
+		near: leadingFields("user", "login", "logname", "用户", "用戶", "ユーザー"), fold: []string{"user", "login", "logname", "用户", "用戶", "ユーザー"}},
 
 	// a public IP address; not a private, loopback, link-local, CGNAT or
 	// documentation one, nor a version
-	{kind: "IP", cat: "ip", markers: []string{"."}, at: ipv4At,
+	{kind: "IP", cat: "ip", markers: []string{"."}, near: ipv4Candidates, at: ipv4At,
 		re: lazyre.New(`(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}`)},
-	{kind: "IP", cat: "ip", markers: []string{":"}, bound: alnum + ":_", ok: ipv6OK,
+	{kind: "IP", cat: "ip", markers: []string{":"}, near: ipv6Candidates, bound: alnum + ":_", ok: ipv6OK,
 		re: lazyre.New(`[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,7}`)},
 
 	// a cloud bucket: s3://<b>, gs://<b>, oss://, cos://, abfss://<c>@<account>…,
 	// <b>.s3.amazonaws.com, s3.amazonaws.com/<b>, <account>.blob.core.windows.net/<c>
-	{cat: "bucket", groups: []string{"BUCKET", "BUCKET"}, groupOK: []func(string) bool{bucketOK, bucketOK}, markers: []string{"://"},
+	{cat: "bucket", groups: []string{"BUCKET", "BUCKET"}, groupOK: []func(string) bool{bucketOK, bucketOK}, markers: []string{"://"}, near: markedTokens("://"),
 		re: lazyre.New(`(?i:\b(?:s3a?|s3n|gs|oss|cosn?|obs|r2|ks3|bos|tos|az|azure|wasbs?|abfss?)://)(` + bucketRe + `)(?:@([a-z0-9]{3,24})\.(?:blob|dfs)\.core\.windows\.net)?`)},
 	{kind: "BUCKET", cat: "bucket", ok: bucketOK, fold: bucketHosts, back: 128, ahead: 32,
 		re: lazyre.New(`(?:^|[^A-Za-z0-9.-])([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(?:s3(?:[.-](?:dualstack\.)?[a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?|s3-accelerate\.amazonaws\.com` +
@@ -255,8 +256,11 @@ func dateOK(v string) bool {
 	num := func(s string) int { n, _ := strconv.Atoi(s); return n }
 	yearAgo := dateClock().AddDate(-1, 0, 0)
 	valid := func(y, m, d int) bool {
-		return y >= 1900 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= 31 &&
-			time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.Local).Before(yearAgo)
+		if y < 1900 || y > 2099 || m < 1 || m > 12 || d < 1 || d > 31 {
+			return false
+		}
+		date := time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.Local)
+		return date.Day() == d && date.Before(yearAgo)
 	}
 	if len(ns) == 2 { // March 5, 1990 or 5 March 1990
 		l := strings.ToLower(v)
@@ -519,7 +523,7 @@ func hostOK(v string) bool {
 		return false // an address is the IP category's
 	}
 	for _, ex := range []string{"example.com", "example.org", "example.net", ".example", ".test", ".invalid", ".localhost"} {
-		if l == strings.TrimPrefix(ex, ".") || strings.HasSuffix(l, ex) {
+		if inDomain(l, ex) {
 			return false
 		}
 	}
@@ -563,13 +567,30 @@ func publicIP(a netip.Addr) bool {
 	return true
 }
 
+// A single equals often assigns a public address in a log or query.
+// Require a network field to avoid matching package pins and versions.
+func ipAssignment(before string) bool {
+	name := strings.ToLower(before[nameStart(before, len(before)):])
+	if i := strings.LastIndexAny(name, "._-"); i >= 0 {
+		name = name[i+1:]
+	}
+	switch name {
+	case "ip", "ip4", "ipv4", "host", "addr", "address", "remote", "server", "client", "src", "dst", "peer", "clientip", "remoteip", "publicip":
+		return true
+	}
+	return false
+}
+
 // ipv4At says the dotted quad at s[a:b] is a public address, not a piece
 // of a longer one or of a version: 1.2.3.4.5, v1.2.3.4, ==1.2.3.4,
 // Chrome/120.0.6099.109, version 2.31.0.1.
 func ipv4At(s string, a, b int) bool {
 	if a > 0 {
 		c := s[a-1]
-		if strings.IndexByte(alnum+"._-=~^", c) >= 0 {
+		if c == '=' && !ipAssignment(s[:a-1]) {
+			return false
+		}
+		if strings.IndexByte(alnum+"._-~^", c) >= 0 {
 			return false
 		}
 		// a product's version, not a URL's host

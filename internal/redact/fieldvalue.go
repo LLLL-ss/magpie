@@ -282,23 +282,24 @@ func nextField(s string, a, b int) bool {
 // so a pattern's ^ there is the start of a word, as it is after a space.
 func fieldMatches(re *regexp.Regexp, s string) [][]int {
 	var out [][]int
-	for at := 0; ; {
-		again := -1
-		for _, m := range re.FindAllStringSubmatchIndex(s[at:], -1) {
-			for x := range m {
-				if m[x] >= 0 {
-					m[x] += at
-				}
-			}
-			if len(m) > 3 && m[2] > at && nextField(s, m[2], m[3]) {
-				again = m[2]
-				break
-			}
-			out = append(out, m)
+	for at := 0; at < len(s); {
+		// Asking for all remaining matches here rescans the whole suffix
+		// after every empty assignment in a list of environment variables.
+		m := re.FindStringSubmatchIndex(s[at:])
+		if m == nil {
+			break
 		}
-		if again < 0 {
-			return out
+		for i := range m {
+			if m[i] >= 0 {
+				m[i] += at
+			}
 		}
-		at = again
+		if len(m) > 3 && m[2] > at && nextField(s, m[2], m[3]) {
+			at = m[2]
+			continue
+		}
+		out = append(out, m)
+		at = m[1]
 	}
+	return out
 }

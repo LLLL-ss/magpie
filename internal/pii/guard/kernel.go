@@ -7,6 +7,10 @@ import "math"
 // len(a) a multiple of 32.
 var dot4fast func(a, b []int8, out *[4]int32)
 
+// dot4unsigned multiplies an unshifted quantized row by four signed
+// columns. Available only for positive multiples of 32 on AVX-VNNI.
+var dot4unsigned func(a []uint8, b []int8, out *[4]int32)
+
 // dot4 is dot4fast, or the same in Go.
 func dot4(a, b []int8, out *[4]int32) {
 	k := len(a)

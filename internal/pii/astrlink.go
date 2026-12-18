@@ -194,12 +194,26 @@ var guardBackend = &backend{
 	classify: guardClassify,
 	heldBack: guardHeldBack,
 	chunk:    guardChunk,
+	batchSize: func() int {
+		gsrv.mu.Lock()
+		m, _ := gsrv.m.(*guard.Model)
+		gsrv.mu.Unlock()
+		if m != nil {
+			return m.ReadSize()
+		}
+		return 1
+	},
 }
 
 // guardClassify is what the model finds in texts, loaded if it isn't.
 // The caller holds the backend's turn.
 func guardClassify(texts []string) ([][]redact.Found, error) {
-	out, err := guardClassifyTurn(texts)
+	var read guard.BatchReader
+	return guardClassifyWith(&read, texts)
+}
+
+func guardClassifyWith(read *guard.BatchReader, texts []string) ([][]redact.Found, error) {
+	out, err := guardClassifyTurn(read, texts)
 	gsrv.mu.Lock()
 	gsrv.failed = ""
 	switch {
@@ -217,7 +231,7 @@ func guardClassify(texts []string) ([][]redact.Found, error) {
 	return out, err
 }
 
-func guardClassifyTurn(texts []string) ([][]redact.Found, error) {
+func guardClassifyTurn(read *guard.BatchReader, texts []string) ([][]redact.Found, error) {
 	gsrv.mu.Lock()
 	m, gen := gsrv.m, gsrv.gen
 	gsrv.mu.Unlock()
@@ -228,8 +242,18 @@ func guardClassifyTurn(texts []string) ([][]redact.Found, error) {
 		}
 	}
 	out := make([][]redact.Found, len(texts))
+	var batch [][]guard.Span
+	if gpu, ok := m.(*guard.Model); ok && len(texts) > 1 {
+		batch = read.Find(gpu, texts)
+	}
 	for i, t := range texts {
-		for _, s := range m.Find(t) {
+		var spans []guard.Span
+		if batch != nil {
+			spans = batch[i]
+		} else {
+			spans = m.Find(t)
+		}
+		for _, s := range spans {
 			// the score as the cache file keeps it, so a restart doesn't
 			// move it over or under the threshold
 			out[i] = append(out[i], redact.Found{Start: s.Start, End: s.End, Label: guardLabel(s.Label),
@@ -390,7 +414,10 @@ func (guardModel) Size() int64 { return guardSize() }
 func (guardModel) MinScore() float64 { return guard.MinScore }
 
 func (guardModel) Find(ctx context.Context, texts []string) ([][]redact.Found, error) {
-	return guardBackend.find(ctx, texts)
+	var read guard.BatchReader
+	return guardBackend.findWith(ctx, texts, func(batch []string) ([][]redact.Found, error) {
+		return guardClassifyWith(&read, batch)
+	})
 }
 
 func (guardModel) Now() Status {
