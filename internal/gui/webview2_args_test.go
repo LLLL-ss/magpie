@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -39,6 +40,7 @@ func wailsBrowserArgs(o application.WindowsOptions) []string {
 // lists (Chromium keeps only the last of two), one --enable-features, and
 // every other argument as written.
 func TestWebView2ArgsMergeTheUsers(t *testing.T) {
+	t.Setenv("MAGPIE_LOW_GPU", "")
 	for _, c := range []struct {
 		name, env string
 		want      []string
@@ -196,4 +198,50 @@ func TestWebView2ArgsSurviveWailsInit(t *testing.T) {
 		t.Fatalf("the started value didn't reach the options:\n%s", out)
 	}
 	t.Logf("%s", strings.SplitN(string(out), "\n", 2)[0])
+}
+
+// Check the options that reach Wails, including the user's feature lists.
+func TestWebView2LowGPU(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows WebView2")
+	}
+	old := webview2env.Args
+	t.Cleanup(func() { webview2env.Args = old })
+	for _, tc := range []struct {
+		mode, args string
+		want       bool
+	}{
+		{"", "--lang=zh", false},
+		{"0", "--lang=zh", false},
+		{"1", "--lang=zh --disable-features=Foo --enable-features=Bar", true},
+		{"1", "--lang=zh --disable-gpu", true},
+		{"1", "--lang=zh --use-angle=gl", false},
+		{"1", "--lang=zh --enable-gpu", false},
+	} {
+		t.Run(tc.mode+tc.args, func(t *testing.T) {
+			t.Setenv("MAGPIE_LOW_GPU", tc.mode)
+			webview2env.Args = tc.args
+			got := wailsBrowserArgs(windowsOptions())
+			for _, flag := range []string{"--disable-gpu", "--disable-gpu-early-init", "--disable-gpu-compositing", "--disable-gpu-rasterization", "--disable-accelerated-2d-canvas", "--disable-accelerated-video-decode", "--disable-direct-composition", "--use-angle=warp"} {
+				count := 0
+				for _, arg := range got {
+					if arg == flag {
+						count++
+					}
+				}
+				if count > 1 || (count == 1) != tc.want {
+					t.Errorf("got %d copies of %s in %q, low GPU wanted: %t", count, flag, got, tc.want)
+				}
+			}
+			for _, arg := range strings.Fields(tc.args) {
+				if _, value, ok := strings.Cut(arg, "-features="); ok {
+					if !strings.Contains(strings.Join(got, " "), value) {
+						t.Errorf("lost %q in %q", arg, got)
+					}
+				} else if !slices.Contains(got, arg) {
+					t.Errorf("lost %q in %q", arg, got)
+				}
+			}
+		})
+	}
 }

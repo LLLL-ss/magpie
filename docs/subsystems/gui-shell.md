@@ -87,6 +87,21 @@ origin where you trust all other pages, since paths share a browser origin.
 
 ## Constraints and failure behavior
 
+### Windows software rendering
+
+On Windows, start magpie with `MAGPIE_LOW_GPU=1` to request software
+rendering for the main window and tray panel. Quit magpie from the tray
+and reopen it without that variable to restore the normal WebView2 path.
+This can reduce GPU activity at the cost of CPU time. It sets no GPU
+limit and does not change the gateway or masking model.
+
+[`windowsOptions`](../../internal/gui/app.go) merges the user's WebView2
+features first. [`softwareRendering`](../../internal/gui/webview2.go)
+leaves the graphics configuration alone if the user chose an ANGLE or GL
+backend, enabled GPU rendering, or disabled software rasterization through
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`. Run
+`go test ./internal/gui -run TestWebView2` on Windows to check both paths.
+
 ### Appearance reads
 
 `lookPaint` in [`appearance.js`](../../internal/gui/assets/appearance.js)

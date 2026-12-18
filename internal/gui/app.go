@@ -344,6 +344,9 @@ func windowsOptions() application.WindowsOptions {
 	disabled, enabled, other := webView2Args(webview2env.Args)
 	disabled = sharedFrameProcess(disabled, enabled)
 	disabled = occlusionOff(disabled, enabled)
+	if runtime.GOOS == "windows" && os.Getenv("MAGPIE_LOW_GPU") == "1" {
+		other = softwareRendering(other)
+	}
 	return application.WindowsOptions{
 		DisableQuitOnLastWindowClosed: true,
 		WebviewUserDataPath:           appdir.WebView(),

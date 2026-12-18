@@ -107,6 +107,28 @@ func webView2Args(env string) (disabled, enabled, other []string) {
 	return disabled, enabled, other
 }
 
+// softwareRendering requests a CPU rendering path for both WebView2 windows.
+// Leave the entire choice to the user if they selected a graphics backend.
+func softwareRendering(args []string) []string {
+	for _, arg := range args {
+		switch key, _, _ := strings.Cut(arg, "="); key {
+		case "--enable-gpu", "--enable-gpu-rasterization", "--enable-gpu-compositing",
+			"--use-angle", "--use-gl", "--disable-software-rasterizer":
+			return args
+		}
+	}
+	for _, flag := range []string{
+		"--disable-gpu", "--disable-gpu-early-init", "--disable-gpu-compositing",
+		"--disable-gpu-rasterization", "--disable-accelerated-2d-canvas",
+		"--disable-accelerated-video-decode", "--disable-direct-composition", "--use-angle=warp",
+	} {
+		if !slices.Contains(args, flag) {
+			args = append(args, flag)
+		}
+	}
+	return args
+}
+
 // isolateSandboxedFrames is the Chromium feature that runs a sandboxed
 // frame in a process of its own. WebView2 157 has it on, and Wails
 // (v3.0.0-beta.24) registers its WebResourceRequested filter with
